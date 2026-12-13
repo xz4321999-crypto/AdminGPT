@@ -10,6 +10,7 @@ import {
   Search,
   ShoppingBag,
   Wallet,
+  X,
   XCircle,
 } from 'lucide-react';
 import {CreateOrderModal} from './components/CreateOrderModal';
@@ -293,6 +294,18 @@ export default function App() {
     }
     setOrders((prev) => [orderWithSource, ...prev]);
     setSelectedOrderForReceipt(orderWithSource);
+  };
+
+  const handleDeleteOrder = async (orderId: string) => {
+    setOrders((prev) => prev.filter((o) => o.id !== orderId));
+    setSelectedOrderForReceipt((prev) => (prev && prev.id === orderId ? null : prev));
+    try {
+      await fetch(`/api/orders?id=${encodeURIComponent(orderId)}`, {
+        method: 'DELETE',
+      });
+    } catch {
+      // Optimistic removal kept
+    }
   };
 
   const renderStatus = (status: PaymentStatus) => {
@@ -700,14 +713,25 @@ export default function App() {
                           </td>
 
                           <td className="py-4 px-5 align-top text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedOrderForReceipt(order)}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
-                            >
-                              <FileText className="w-3.5 h-3.5" />
-                              <span>สร้างใบเสร็จ</span>
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedOrderForReceipt(order)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                <span>สร้างใบเสร็จ</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteOrder(order.id)}
+                                className="w-8 h-8 rounded-md bg-[#091522] border border-[#f0b940]/30 text-[#CBD5E1] hover:text-[#ff4d6d] hover:border-[#ff4d6d]/60 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                                aria-label={`ลบคำสั่งซื้อ ${order.id}`}
+                                title="ลบรายการนี้"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -774,6 +798,15 @@ export default function App() {
                           >
                             <FileText className="w-3.5 h-3.5" />
                             <span>สร้างใบเสร็จ</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteOrder(order.id)}
+                            className="w-8 h-8 rounded-md bg-[#091522] border border-[#f0b940]/30 text-[#CBD5E1] hover:text-[#ff4d6d] hover:border-[#ff4d6d]/60 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                            aria-label={`ลบคำสั่งซื้อ ${order.id}`}
+                            title="ลบรายการนี้"
+                          >
+                            <X className="w-4 h-4" />
                           </button>
                         </div>
                       </div>

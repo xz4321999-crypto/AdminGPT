@@ -469,7 +469,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   if (origin && isAllowedOrigin(origin, host)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, x-connection-key, x-webhook-secret, Authorization',
@@ -566,6 +566,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     writeOrders(updated);
 
     sendJson(res, 201, {ok: true, order});
+    return;
+  }
+
+  if (req.method === 'DELETE') {
+    if (!isSameOriginAdminBrowser(req)) {
+      const providedKey = extractConnectionKey(req);
+      if (!verifyConnectionKey(providedKey)) {
+        sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
+        return;
+      }
+    }
+
+    let rawId = req.query?.id;
+    if (!rawId && req.url) {
+      try {
+        const parsedUrl = new URL(req.url, 'http://localhost');
+        rawId = parsedUrl.searchParams.get('id') || undefined;
+      } catch {
+        // Ignore URL parse errors
+      }
+    }
+    const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
+    const targetId = cleanText(idValue, 40);
+    if (!targetId) {
+      sendJson(res, 400, {ok: false, error: 'กรุณาระบุรหัสคำสั่งซื้อที่ต้องการลบ'});
+      return;
+    }
+
+    const existing = readOrders();
+    const updated = existing.filter((o) => o.id !== targetId);
+    if (updated.length === existing.length) {
+      sendJson(res, 404, {ok: false, error: 'ไม่พบคำสั่งซื้อที่ระบุ'});
+      return;
+    }
+
+    writeOrders(updated);
+    sendJson(res, 200, {ok: true, deletedId: targetId});
     return;
   }
 

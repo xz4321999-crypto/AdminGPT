@@ -1,5 +1,5 @@
 import {useState, type FormEvent} from 'react';
-import {Plus, Trash2, X} from 'lucide-react';
+import {Plus, X} from 'lucide-react';
 import {SAMPLE_HARDWARE_CATALOG} from '../data/orders';
 import type {AdminOrder, OrderItem, PaymentStatus} from '../types/orders';
 
@@ -240,42 +240,49 @@ export function CreateOrderModal({
             </div>
 
             <div className="space-y-2">
-              {items.map((item) => (
-                <div
-                  key={item.sku}
-                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#132942] border border-[#f0b940]/25 text-xs"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-semibold text-white truncate">{item.name}</div>
-                    <div className="text-[#CBD5E1] font-mono">
-                      ฿{item.unitPriceTHB.toLocaleString()} / ชิ้น
+              {items.length === 0 ? (
+                <div className="px-3.5 py-3 rounded-lg bg-[#132942]/60 border border-dashed border-[#f0b940]/30 text-xs text-[#CBD5E1] text-center">
+                  ยังไม่มีรายการสินค้า — เลือกสินค้าด้านบนแล้วกดปุ่ม &ldquo;เพิ่มรายการ&rdquo;
+                </div>
+              ) : (
+                items.map((item) => (
+                  <div
+                    key={item.sku}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#132942] border border-[#f0b940]/25 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-white truncate">{item.name}</div>
+                      <div className="text-[#CBD5E1] font-mono">
+                        ฿{item.unitPriceTHB.toLocaleString()} / ชิ้น
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={item.quantity}
+                        onChange={(e) => {
+                          const qty = Math.max(1, Number(e.target.value) || 1);
+                          setItems((prev) =>
+                            prev.map((x) => (x.sku === item.sku ? {...x, quantity: qty} : x)),
+                          );
+                        }}
+                        className="w-16 px-2 py-1 rounded bg-[#091522] border border-[#f0b940]/30 text-center font-mono tabular-nums text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setItems((prev) => prev.filter((x) => x.sku !== item.sku))}
+                        className="w-7 h-7 rounded-md bg-[#091522] border border-[#f0b940]/25 text-[#CBD5E1] hover:text-[#ff4d6d] hover:border-[#ff4d6d]/60 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                        aria-label={`ลบ ${item.name}`}
+                        title="ลบสินค้ารายการนี้"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <input
-                      type="number"
-                      min={1}
-                      max={99}
-                      value={item.quantity}
-                      onChange={(e) => {
-                        const qty = Math.max(1, Number(e.target.value) || 1);
-                        setItems((prev) =>
-                          prev.map((x) => (x.sku === item.sku ? {...x, quantity: qty} : x)),
-                        );
-                      }}
-                      className="w-16 px-2 py-1 rounded bg-[#091522] border border-[#f0b940]/30 text-center font-mono tabular-nums text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setItems((prev) => prev.filter((x) => x.sku !== item.sku))}
-                      className="p-1 text-[#CBD5E1] hover:text-[#d946ef] cursor-pointer"
-                      aria-label="ลบรายการ"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                ))
+              )}
             </div>
           </div>
 
