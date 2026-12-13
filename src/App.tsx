@@ -41,19 +41,27 @@ export default function App() {
 
   const fetchBridgeStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/bridge/status');
-      if (!res.ok) return;
-      const data = (await res.json()) as Partial<BridgeStatus> & {
-        ok?: boolean;
-        status?: string;
-      };
-      if (typeof data.configured === 'boolean') {
-        setBridgeStatus({
-          configured: data.configured,
-          source: data.source || 'env',
-        });
-      } else if (data.ok === true && data.status === 'ready') {
-        setBridgeStatus({configured: true, source: 'env'});
+      const [statusRes, setupRes] = await Promise.all([
+        fetch('/api/bridge/status'),
+        fetch('/api/bridge/setup'),
+      ]);
+
+      if (setupRes.ok) {
+        const setupData = (await setupRes.json()) as Partial<BridgeStatus>;
+        if (typeof setupData.configured === 'boolean') {
+          setBridgeStatus({
+            configured: setupData.configured,
+            source: setupData.source || 'env',
+          });
+          return;
+        }
+      }
+
+      if (statusRes.ok) {
+        const statusData = (await statusRes.json()) as {ok?: boolean; status?: string};
+        if (statusData.ok === true && statusData.status === 'ready') {
+          setBridgeStatus({configured: true, source: 'env'});
+        }
       }
     } catch {
       // Ignore network errors

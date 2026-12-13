@@ -1,7 +1,7 @@
 import type {IncomingMessage, ServerResponse} from 'node:http';
 
 type VercelRequest = IncomingMessage & {
-  query?: Record<string, string | string[] | undefined>;
+  query?: Record<string, unknown>;
   body?: unknown;
 };
 

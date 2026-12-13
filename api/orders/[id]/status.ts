@@ -12,7 +12,7 @@ interface AdminOrder {
 }
 
 type VercelRequest = IncomingMessage & {
-  query?: Record<string, string | string[] | undefined>;
+  query?: Record<string, unknown>;
   body?: unknown;
 };
 
@@ -21,8 +21,28 @@ type VercelResponse = ServerResponse & {
   json?: (data: unknown) => void;
 };
 
+interface StoredBridgeAuth {
+  salt: string;
+  hash: string;
+  claimedAt: string;
+}
+
 const ORDERS_STORE_SYMBOL = Symbol.for('gearpro.orders');
-const ORDERS_TMP_FILE = path.resolve('/tmp', 'gearpro-orders.json');
+const BRIDGE_AUTH_SYMBOL = Symbol.for('gearpro.bridgeAuth');
+
+function resolveOrdersFilePath(): string {
+  if (process.env.VERCEL) {
+    return path.resolve('/tmp', 'gearpro-orders.json');
+  }
+  return path.resolve(process.cwd(), 'storage', 'orders.json');
+}
+
+function resolveAuthFilePath(): string {
+  if (process.env.VERCEL) {
+    return path.resolve('/tmp', 'gearpro-bridge-auth.json');
+  }
+  return path.resolve(process.cwd(), 'storage', 'bridge-auth.json');
+}
 
 function getGlobalOrders(): AdminOrder[] | undefined {
   return (globalThis as Record<symbol, AdminOrder[] | undefined>)[ORDERS_STORE_SYMBOL];
@@ -48,17 +68,54 @@ function getConfiguredSecrets(): string[] {
     .filter(Boolean);
 }
 
+function readClaimedAuth(): StoredBridgeAuth | null {
+  const cached = (globalThis as Record<symbol, StoredBridgeAuth | undefined>)[BRIDGE_AUTH_SYMBOL];
+  if (cached && typeof cached.salt === 'string' && typeof cached.hash === 'string') {
+    return cached;
+  }
+  try {
+    const authFile = resolveAuthFilePath();
+    if (fs.existsSync(authFile)) {
+      const raw = fs.readFileSync(authFile, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoredBridgeAuth>;
+      if (typeof parsed.salt === 'string' && typeof parsed.hash === 'string') {
+        const auth: StoredBridgeAuth = {
+          salt: parsed.salt,
+          hash: parsed.hash,
+          claimedAt: typeof parsed.claimedAt === 'string' ? parsed.claimedAt : '',
+        };
+        (globalThis as Record<symbol, StoredBridgeAuth | undefined>)[BRIDGE_AUTH_SYMBOL] = auth;
+        return auth;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function verifyConnectionKey(providedKey: string): boolean {
   const cleanProvided = providedKey.trim();
   if (!cleanProvided) return false;
   const secrets = getConfiguredSecrets();
-  if (secrets.length === 0) return false;
-  const providedBuf = Buffer.from(cleanProvided, 'utf8');
-  return secrets.some((expected) => {
-    const expectedBuf = Buffer.from(expected, 'utf8');
-    if (expectedBuf.length !== providedBuf.length) return false;
-    return crypto.timingSafeEqual(expectedBuf, providedBuf);
-  });
+  if (secrets.length > 0) {
+    const providedBuf = Buffer.from(cleanProvided, 'utf8');
+    return secrets.some((expected) => {
+      const expectedBuf = Buffer.from(expected, 'utf8');
+      if (expectedBuf.length !== providedBuf.length) return false;
+      return crypto.timingSafeEqual(expectedBuf, providedBuf);
+    });
+  }
+  const claimed = readClaimedAuth();
+  if (!claimed) return false;
+  try {
+    const derived = crypto.scryptSync(cleanProvided, claimed.salt, 64);
+    const storedBuf = Buffer.from(claimed.hash, 'hex');
+    if (derived.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, storedBuf);
+  } catch {
+    return false;
+  }
 }
 
 function isSameHostOrigin(req: IncomingMessage): boolean {
@@ -91,9 +148,10 @@ function readOrders(): AdminOrder[] {
   if (Array.isArray(cached)) {
     return cached;
   }
+  const filePath = resolveOrdersFilePath();
   try {
-    if (fs.existsSync(ORDERS_TMP_FILE)) {
-      const raw = fs.readFileSync(ORDERS_TMP_FILE, 'utf8');
+    if (fs.existsSync(filePath)) {
+      const raw = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
         const list = parsed as AdminOrder[];
@@ -111,8 +169,13 @@ function readOrders(): AdminOrder[] {
 
 function writeOrders(orders: AdminOrder[]): void {
   setGlobalOrders(orders);
+  const filePath = resolveOrdersFilePath();
   try {
-    fs.writeFileSync(ORDERS_TMP_FILE, JSON.stringify(orders, null, 2), 'utf8');
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, {recursive: true});
+    }
+    fs.writeFileSync(filePath, JSON.stringify(orders, null, 2), 'utf8');
   } catch {
     // Keep memory state
   }
@@ -185,7 +248,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   }
 
   const rawId = req.query?.id;
-  const targetId = (Array.isArray(rawId) ? rawId[0] : rawId || '').trim().slice(0, 40);
+  const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
+  const targetId = typeof idValue === 'string' ? idValue.trim().slice(0, 40) : '';
   const nextStatus =
     body && typeof body === 'object' ? (body as Record<string, unknown>).paymentStatus : undefined;
 
