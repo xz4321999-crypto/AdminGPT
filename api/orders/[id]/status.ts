@@ -143,7 +143,26 @@ function isAllowedOrigin(origin: string | undefined, hostHeader: string | undefi
   return false;
 }
 
-function readOrders(): AdminOrder[] {
+const KV_ORDERS_KEY = 'gearpro:orders:v1';
+
+function getKvConfig(): {url: string; token: string} | null {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
+  const token = (
+    process.env.KV_REST_API_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
+    ''
+  ).trim();
+  if (!url || !token) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  } catch {
+    return null;
+  }
+  return {url: url.replace(/\/+$/, ''), token};
+}
+
+function readLocalOrders(): AdminOrder[] {
   const cached = getGlobalOrders();
   if (Array.isArray(cached)) {
     return cached;
@@ -167,7 +186,7 @@ function readOrders(): AdminOrder[] {
   return empty;
 }
 
-function writeOrders(orders: AdminOrder[]): void {
+function writeLocalOrders(orders: AdminOrder[]): void {
   setGlobalOrders(orders);
   const filePath = resolveOrdersFilePath();
   try {
@@ -178,6 +197,47 @@ function writeOrders(orders: AdminOrder[]): void {
     fs.writeFileSync(filePath, JSON.stringify(orders, null, 2), 'utf8');
   } catch {
     // Keep memory state
+  }
+}
+
+async function readOrders(): Promise<AdminOrder[]> {
+  const localOrders = readLocalOrders();
+  const kv = getKvConfig();
+  if (!kv) return localOrders;
+  try {
+    const res = await fetch(`${kv.url}/get/${encodeURIComponent(KV_ORDERS_KEY)}`, {
+      headers: {Authorization: `Bearer ${kv.token}`},
+    });
+    if (!res.ok) return localOrders;
+    const data = (await res.json()) as {result?: unknown};
+    if (typeof data.result === 'string' && data.result.trim()) {
+      const parsed = JSON.parse(data.result);
+      if (Array.isArray(parsed)) {
+        writeLocalOrders(parsed as AdminOrder[]);
+        return parsed as AdminOrder[];
+      }
+    }
+  } catch {
+    // Fallback
+  }
+  return localOrders;
+}
+
+async function writeOrders(orders: AdminOrder[]): Promise<void> {
+  writeLocalOrders(orders);
+  const kv = getKvConfig();
+  if (!kv) return;
+  try {
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_ORDERS_KEY)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(JSON.stringify(orders)),
+    });
+  } catch {
+    // Keep local state
   }
 }
 
@@ -258,7 +318,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const orders = readOrders();
+  const orders = await readOrders();
   const index = orders.findIndex((o) => o.id === targetId);
   if (index === -1) {
     sendJson(res, 404, {ok: false, error: 'ไม่พบคำสั่งซื้อที่ระบุ'});
@@ -266,6 +326,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   }
 
   orders[index] = {...orders[index], paymentStatus: nextStatus};
-  writeOrders(orders);
+  await writeOrders(orders);
   sendJson(res, 200, {ok: true, order: orders[index]});
 }

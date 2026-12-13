@@ -5,12 +5,13 @@ import {
   ExternalLink,
   FileText,
   KeyRound,
+  MapPin,
+  Phone,
   Plus,
   RefreshCw,
   Search,
   ShoppingBag,
   Wallet,
-  X,
   XCircle,
 } from 'lucide-react';
 import {CreateOrderModal} from './components/CreateOrderModal';
@@ -18,13 +19,62 @@ import {ReceiptModal} from './components/ReceiptModal';
 import {INITIAL_ADMIN_ORDERS, STORE_IDENTITY} from './data/orders';
 import type {AdminOrder, PaymentStatus} from './types/orders';
 
+const ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v1';
+
+function loadSavedOrderHistory(): AdminOrder[] {
+  if (typeof window === 'undefined') return INITIAL_ADMIN_ORDERS;
+  try {
+    const raw = window.localStorage.getItem(ORDER_HISTORY_STORAGE_KEY);
+    if (!raw) return INITIAL_ADMIN_ORDERS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed as AdminOrder[];
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return INITIAL_ADMIN_ORDERS;
+}
+
+function saveOrderHistory(list: AdminOrder[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ORDER_HISTORY_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): AdminOrder[] {
+  const byId = new Map<string, AdminOrder>();
+  for (const order of existing) {
+    if (order && typeof order.id === 'string') {
+      byId.set(order.id, order);
+    }
+  }
+  for (const order of incoming) {
+    if (order && typeof order.id === 'string') {
+      byId.set(order.id, order);
+    }
+  }
+  const seen = new Set<string>();
+  const result: AdminOrder[] = [];
+  for (const order of [...incoming, ...existing]) {
+    if (!order || typeof order.id !== 'string' || seen.has(order.id)) continue;
+    seen.add(order.id);
+    const merged = byId.get(order.id);
+    if (merged) result.push(merged);
+  }
+  return result;
+}
+
 interface BridgeStatus {
   configured: boolean;
   source: 'env' | 'claimed' | 'unconfigured';
 }
 
 export default function App() {
-  const [orders, setOrders] = useState<AdminOrder[]>(INITIAL_ADMIN_ORDERS);
+  const [orders, setOrders] = useState<AdminOrder[]>(() => loadSavedOrderHistory());
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | PaymentStatus>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'web'>('all');
@@ -81,7 +131,8 @@ export default function App() {
       }
       const data = await res.json();
       if (Array.isArray(data.orders)) {
-        setOrders(data.orders as AdminOrder[]);
+        const incoming = data.orders as AdminOrder[];
+        setOrders((prev) => mergeOrderHistory(incoming, prev));
       }
     } catch {
       if (showSpinner) {
@@ -91,6 +142,10 @@ export default function App() {
       if (showSpinner) setIsSyncing(false);
     }
   }, []);
+
+  useEffect(() => {
+    saveOrderHistory(orders);
+  }, [orders]);
 
   const ingestExternalOrderPayload = useCallback(
     async (payload: unknown, connectionKey?: string) => {
@@ -136,8 +191,8 @@ export default function App() {
   // Listen for URL query (?order=JSON&key=...) or postMessage from https://gg-six-sepia.vercel.app/
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const orderParam = params.get('order');
-    const keyParam = params.get('key') || undefined;
+    const orderParam = params.get('order') || params.get('data') || params.get('payload');
+    const keyParam = params.get('key') || params.get('secret') || undefined;
     if (orderParam) {
       try {
         const parsed = JSON.parse(orderParam) as Record<string, unknown>;
@@ -151,7 +206,10 @@ export default function App() {
           embeddedKey,
         );
         params.delete('order');
+        params.delete('data');
+        params.delete('payload');
         params.delete('key');
+        params.delete('secret');
         const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
         window.history.replaceState({}, '', nextUrl);
       } catch {
@@ -249,6 +307,8 @@ export default function App() {
         order.receiptNumber.toLowerCase().includes(q) ||
         order.customerName.toLowerCase().includes(q) ||
         order.customerPhone.toLowerCase().includes(q) ||
+        order.customerContact.toLowerCase().includes(q) ||
+        order.shippingAddress.toLowerCase().includes(q) ||
         itemMatch
       );
     });
@@ -292,20 +352,8 @@ export default function App() {
     } catch {
       // Fallback to local state update
     }
-    setOrders((prev) => [orderWithSource, ...prev]);
+    setOrders((prev) => [orderWithSource, ...prev.filter((o) => o.id !== orderWithSource.id)]);
     setSelectedOrderForReceipt(orderWithSource);
-  };
-
-  const handleDeleteOrder = async (orderId: string) => {
-    setOrders((prev) => prev.filter((o) => o.id !== orderId));
-    setSelectedOrderForReceipt((prev) => (prev && prev.id === orderId ? null : prev));
-    try {
-      await fetch(`/api/orders?id=${encodeURIComponent(orderId)}`, {
-        method: 'DELETE',
-      });
-    } catch {
-      // Optimistic removal kept
-    }
   };
 
   const renderStatus = (status: PaymentStatus) => {
@@ -541,7 +589,7 @@ export default function App() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="ค้นหาเลขที่คำสั่งซื้อ, เลขที่ใบเสร็จ, ชื่อลูกค้า หรือรุ่นสินค้า..."
+                placeholder="ค้นหาเลขที่คำสั่งซื้อ, ชื่อ-นามสกุล, เบอร์โทร, ที่อยู่ หรือสินค้า..."
                 className="w-full pl-10 pr-4 py-2.5 rounded-lg bg-[#091522] border border-[#f0b940]/35 text-sm text-white placeholder-[#CBD5E1]/60 focus:outline-none focus:border-[#00e5ff]"
               />
             </div>
@@ -635,10 +683,9 @@ export default function App() {
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-[#091522]/75 border-b border-[#f0b940]/25 text-xs font-medium text-[#f0b940]">
-                      <th className="py-3.5 px-5">รหัสคำสั่งซื้อ</th>
-                      <th className="py-3.5 px-4">วันที่</th>
-                      <th className="py-3.5 px-4">ชื่อลูกค้า</th>
-                      <th className="py-3.5 px-4">รายการสินค้าและจำนวน</th>
+                      <th className="py-3.5 px-5">รหัสคำสั่งซื้อ / วันที่</th>
+                      <th className="py-3.5 px-4">ข้อมูลลูกค้าและที่อยู่จัดส่ง</th>
+                      <th className="py-3.5 px-4">รายการของในคลังที่จัดซื้อ</th>
                       <th className="py-3.5 px-4 text-right">ยอดรวมสุทธิ</th>
                       <th className="py-3.5 px-4">สถานะการชำระเงิน</th>
                       <th className="py-3.5 px-5 text-right">ออกเอกสาร</th>
@@ -652,49 +699,82 @@ export default function App() {
                           key={order.id}
                           className="hover:bg-[#091522]/45 transition-colors"
                         >
-                          <td className="py-4 px-5 align-top whitespace-nowrap">
+                          <td className="py-4 px-5 align-top whitespace-nowrap space-y-1">
                             <div className="font-mono font-bold text-white">{order.id}</div>
                             <div className="text-xs font-mono text-[#CBD5E1]">
                               {order.receiptNumber}
                             </div>
+                            <div className="text-xs text-[#CBD5E1]">{order.orderDate}</div>
                             {order.source === 'gg-six-sepia.vercel.app' && (
-                              <div className="text-[11px] text-[#00e5ff] mt-0.5">
+                              <div className="text-[11px] text-[#00e5ff] pt-0.5">
                                 จากเว็บ gg-six-sepia.vercel.app
                               </div>
                             )}
                           </td>
 
-                          <td className="py-4 px-4 align-top text-xs text-[#CBD5E1] whitespace-nowrap">
-                            {order.orderDate}
-                          </td>
-
-                          <td className="py-4 px-4 align-top">
+                          <td className="py-4 px-4 align-top max-w-[280px] space-y-1.5">
                             <div className="font-semibold text-white">{order.customerName}</div>
-                            <div className="text-xs font-mono text-[#CBD5E1] mt-0.5">
-                              {order.customerPhone}
+                            <div className="flex items-center gap-1.5 text-xs font-mono text-[#00e5ff]">
+                              <Phone className="w-3.5 h-3.5 shrink-0" />
+                              <span>{order.customerPhone}</span>
+                            </div>
+                            {order.customerContact && order.customerContact !== '-' && (
+                              <div className="text-xs text-[#CBD5E1]">
+                                ติดต่อ: {order.customerContact}
+                              </div>
+                            )}
+                            <div className="flex items-start gap-1.5 text-xs text-[#CBD5E1] leading-relaxed">
+                              <MapPin className="w-3.5 h-3.5 text-[#f0b940] shrink-0 mt-0.5" />
+                              <span>{order.shippingAddress}</span>
+                            </div>
+                            <div className="text-[11px] text-[#CBD5E1]/80">
+                              {order.shippingMethod}
                             </div>
                           </td>
 
-                          <td className="py-4 px-4 align-top">
-                            <ul className="space-y-1 text-xs text-[#CBD5E1]">
-                              {order.items.map((item) => (
-                                <li key={item.sku} className="flex items-center justify-between gap-4">
-                                  <span className="text-white/95 truncate max-w-[260px]">
-                                    {item.name}
-                                  </span>
-                                  <span className="font-mono tabular-nums text-[#f0b940] shrink-0">
-                                    x{item.quantity}
-                                  </span>
+                          <td className="py-4 px-4 align-top min-w-[270px]">
+                            <ul className="space-y-1.5 text-xs text-[#CBD5E1]">
+                              {order.items.map((item, idx) => (
+                                <li
+                                  key={`${item.sku}-${idx}`}
+                                  className="flex items-start justify-between gap-3 pb-1 border-b border-[#f0b940]/10 last:border-b-0 last:pb-0"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-white/95 font-medium truncate max-w-[230px]">
+                                      {item.name}
+                                    </div>
+                                    <div className="text-[11px] font-mono text-[#CBD5E1]/80">
+                                      [{item.sku}] · {item.category} · ฿{item.unitPriceTHB.toLocaleString()}
+                                    </div>
+                                  </div>
+                                  <div className="text-right shrink-0 font-mono tabular-nums">
+                                    <div className="text-[#f0b940] font-semibold">
+                                      x{item.quantity}
+                                    </div>
+                                    <div className="text-[11px] text-[#CBD5E1]">
+                                      ฿{(item.unitPriceTHB * item.quantity).toLocaleString()}
+                                    </div>
+                                  </div>
                                 </li>
                               ))}
                             </ul>
                           </td>
 
-                          <td className="py-4 px-4 align-top text-right whitespace-nowrap">
-                            <div className="font-mono tabular-nums font-bold text-white">
+                          <td className="py-4 px-4 align-top text-right whitespace-nowrap space-y-0.5">
+                            <div className="font-mono tabular-nums font-bold text-[#f0b940]">
                               ฿{total.toLocaleString()}
                             </div>
                             <div className="text-[11px] text-[#CBD5E1]">{order.paymentMethod}</div>
+                            {order.discountTHB > 0 && (
+                              <div className="text-[11px] font-mono text-[#00e5ff]">
+                                ส่วนลด -฿{order.discountTHB.toLocaleString()}
+                              </div>
+                            )}
+                            {order.shippingFeeTHB > 0 && (
+                              <div className="text-[11px] font-mono text-[#CBD5E1]/80">
+                                ค่าจัดส่ง +฿{order.shippingFeeTHB.toLocaleString()}
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-4 px-4 align-top">
@@ -713,25 +793,14 @@ export default function App() {
                           </td>
 
                           <td className="py-4 px-5 align-top text-right whitespace-nowrap">
-                            <div className="inline-flex items-center justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedOrderForReceipt(order)}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
-                              >
-                                <FileText className="w-3.5 h-3.5" />
-                                <span>สร้างใบเสร็จ</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteOrder(order.id)}
-                                className="w-8 h-8 rounded-md bg-[#091522] border border-[#f0b940]/30 text-[#CBD5E1] hover:text-[#ff4d6d] hover:border-[#ff4d6d]/60 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                                aria-label={`ลบคำสั่งซื้อ ${order.id}`}
-                                title="ลบรายการนี้"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedOrderForReceipt(order)}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                              <span>สร้างใบเสร็จ</span>
+                            </button>
                           </td>
                         </tr>
                       );
@@ -748,7 +817,9 @@ export default function App() {
                     <div key={order.id} className="p-4 sm:p-5 space-y-3">
                       <div className="flex items-start justify-between gap-3">
                         <div>
-                          <div className="font-mono text-sm font-bold text-white">{order.id}</div>
+                          <div className="font-mono text-sm font-bold text-white">
+                            {order.id} · <span className="text-[#CBD5E1] font-normal">{order.receiptNumber}</span>
+                          </div>
                           <div className="text-xs text-[#CBD5E1]">{order.orderDate}</div>
                           {order.source === 'gg-six-sepia.vercel.app' && (
                             <div className="text-[11px] text-[#00e5ff] mt-0.5">
@@ -759,16 +830,43 @@ export default function App() {
                         {renderStatus(order.paymentStatus)}
                       </div>
 
-                      <div>
+                      <div className="p-3 rounded-lg bg-[#091522]/70 border border-[#f0b940]/15 space-y-1 text-xs">
                         <div className="text-sm font-semibold text-white">{order.customerName}</div>
-                        <div className="text-xs font-mono text-[#CBD5E1]">{order.customerPhone}</div>
+                        <div className="flex items-center gap-1.5 font-mono text-[#00e5ff]">
+                          <Phone className="w-3.5 h-3.5 shrink-0" />
+                          <span>{order.customerPhone}</span>
+                        </div>
+                        {order.customerContact && order.customerContact !== '-' && (
+                          <div className="text-[#CBD5E1]">ติดต่อ: {order.customerContact}</div>
+                        )}
+                        <div className="flex items-start gap-1.5 text-[#CBD5E1]">
+                          <MapPin className="w-3.5 h-3.5 text-[#f0b940] shrink-0 mt-0.5" />
+                          <span>{order.shippingAddress}</span>
+                        </div>
+                        <div className="text-[11px] text-[#CBD5E1]/80">{order.shippingMethod}</div>
                       </div>
 
-                      <div className="p-3 rounded-lg bg-[#091522] border border-[#f0b940]/20 space-y-1 text-xs">
-                        {order.items.map((item) => (
-                          <div key={item.sku} className="flex justify-between gap-2">
-                            <span className="text-[#CBD5E1] truncate">{item.name}</span>
-                            <span className="font-mono text-[#f0b940] shrink-0">x{item.quantity}</span>
+                      <div className="p-3 rounded-lg bg-[#091522] border border-[#f0b940]/20 space-y-1.5 text-xs">
+                        <div className="text-[11px] font-semibold text-[#f0b940]">
+                          รายการของในคลังที่จัดซื้อ
+                        </div>
+                        {order.items.map((item, idx) => (
+                          <div
+                            key={`${item.sku}-${idx}`}
+                            className="flex items-start justify-between gap-2 pb-1 border-b border-[#f0b940]/10 last:border-b-0 last:pb-0"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-white truncate">{item.name}</div>
+                              <div className="text-[11px] font-mono text-[#CBD5E1]/80">
+                                [{item.sku}] · ฿{item.unitPriceTHB.toLocaleString()}
+                              </div>
+                            </div>
+                            <div className="text-right font-mono shrink-0">
+                              <div className="text-[#f0b940]">x{item.quantity}</div>
+                              <div className="text-[11px] text-[#CBD5E1]">
+                                ฿{(item.unitPriceTHB * item.quantity).toLocaleString()}
+                              </div>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -798,15 +896,6 @@ export default function App() {
                           >
                             <FileText className="w-3.5 h-3.5" />
                             <span>สร้างใบเสร็จ</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteOrder(order.id)}
-                            className="w-8 h-8 rounded-md bg-[#091522] border border-[#f0b940]/30 text-[#CBD5E1] hover:text-[#ff4d6d] hover:border-[#ff4d6d]/60 inline-flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                            aria-label={`ลบคำสั่งซื้อ ${order.id}`}
-                            title="ลบรายการนี้"
-                          >
-                            <X className="w-4 h-4" />
                           </button>
                         </div>
                       </div>
@@ -853,7 +942,15 @@ export default function App() {
         isOpen={isCreateModalOpen}
         onClose={() => setIsCreateModalOpen(false)}
         onCreateOrder={handleCreateOrder}
-        nextSequenceNumber={90 + orders.length}
+        nextSequenceNumber={
+          Math.max(
+            90,
+            ...orders.map((o) => {
+              const tail = Number(o.id.split('-').pop());
+              return Number.isFinite(tail) && tail >= 1000 ? tail - 1000 + 1 : 90;
+            }),
+          ) + 1
+        }
       />
     </div>
   );

@@ -214,7 +214,26 @@ function isSameOriginAdminBrowser(req: IncomingMessage): boolean {
   return false;
 }
 
-function readOrders(): AdminOrder[] {
+const KV_ORDERS_KEY = 'gearpro:orders:v1';
+
+function getKvConfig(): {url: string; token: string} | null {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
+  const token = (
+    process.env.KV_REST_API_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
+    ''
+  ).trim();
+  if (!url || !token) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  } catch {
+    return null;
+  }
+  return {url: url.replace(/\/+$/, ''), token};
+}
+
+function readLocalOrders(): AdminOrder[] {
   const cached = getGlobalOrders();
   if (Array.isArray(cached)) {
     return cached;
@@ -238,7 +257,7 @@ function readOrders(): AdminOrder[] {
   return empty;
 }
 
-function writeOrders(orders: AdminOrder[]): void {
+function writeLocalOrders(orders: AdminOrder[]): void {
   setGlobalOrders(orders);
   const filePath = resolveOrdersFilePath();
   try {
@@ -249,6 +268,73 @@ function writeOrders(orders: AdminOrder[]): void {
     fs.writeFileSync(filePath, JSON.stringify(orders, null, 2), 'utf8');
   } catch {
     // In-memory store remains active if filesystem is read-only
+  }
+}
+
+function mergeOrderLists(primary: AdminOrder[], secondary: AdminOrder[]): AdminOrder[] {
+  const map = new Map<string, AdminOrder>();
+  for (const order of secondary) {
+    if (order && typeof order.id === 'string') {
+      map.set(order.id, order);
+    }
+  }
+  for (const order of primary) {
+    if (order && typeof order.id === 'string') {
+      map.set(order.id, order);
+    }
+  }
+  const seen = new Set<string>();
+  const merged: AdminOrder[] = [];
+  for (const order of [...primary, ...secondary]) {
+    if (!order || typeof order.id !== 'string' || seen.has(order.id)) continue;
+    seen.add(order.id);
+    const latest = map.get(order.id);
+    if (latest) merged.push(latest);
+  }
+  return merged;
+}
+
+async function readOrders(): Promise<AdminOrder[]> {
+  const localOrders = readLocalOrders();
+  const kv = getKvConfig();
+  if (!kv) return localOrders;
+
+  try {
+    const res = await fetch(`${kv.url}/get/${encodeURIComponent(KV_ORDERS_KEY)}`, {
+      headers: {Authorization: `Bearer ${kv.token}`},
+    });
+    if (!res.ok) return localOrders;
+    const data = (await res.json()) as {result?: unknown};
+    if (typeof data.result === 'string' && data.result.trim()) {
+      const parsed = JSON.parse(data.result);
+      if (Array.isArray(parsed)) {
+        const merged = mergeOrderLists(parsed as AdminOrder[], localOrders);
+        writeLocalOrders(merged);
+        return merged;
+      }
+    }
+  } catch {
+    // Fallback to local/memory orders
+  }
+  return localOrders;
+}
+
+async function writeOrders(orders: AdminOrder[]): Promise<void> {
+  writeLocalOrders(orders);
+  const kv = getKvConfig();
+  if (!kv) return;
+
+  try {
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_ORDERS_KEY)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(JSON.stringify(orders)),
+    });
+  } catch {
+    // Local/memory orders remain intact
   }
 }
 
@@ -267,13 +353,27 @@ function toSafeNumber(val: unknown, min = 0, max = 10_000_000, fallback = 0): nu
 
 function normalizePaymentStatus(val: unknown): PaymentStatus {
   const s = typeof val === 'string' ? val.trim().toLowerCase() : '';
-  if (s === 'paid' || s === 'ชำระเงินแล้ว' || s === 'confirmed') return 'paid';
-  if (s === 'cancelled' || s === 'canceled' || s === 'ยกเลิก') return 'cancelled';
+  if (
+    s === 'paid' ||
+    s === 'completed' ||
+    s === 'success' ||
+    s === 'verified' ||
+    s === 'approved' ||
+    s === 'ชำระเงินแล้ว' ||
+    s === 'ชำระแล้ว' ||
+    s === 'โอนแล้ว' ||
+    s === 'confirmed'
+  ) {
+    return 'paid';
+  }
+  if (s === 'cancelled' || s === 'canceled' || s === 'failed' || s === 'rejected' || s === 'ยกเลิก') {
+    return 'cancelled';
+  }
   return 'pending';
 }
 
 function normalizeShippingMethod(val: unknown): AdminOrder['shippingMethod'] {
-  const s = typeof val === 'string' ? val : '';
+  const s = typeof val === 'string' ? val.toLowerCase() : '';
   if (
     s.includes('รับสินค้า') ||
     s.includes('หน้าร้าน') ||
@@ -293,6 +393,94 @@ function normalizePaymentMethod(val: unknown): AdminOrder['paymentMethod'] {
   return 'PromptPay QR';
 }
 
+function formatFullName(
+  raw: Record<string, unknown>,
+  customerObj: Record<string, unknown>,
+  shippingObj: Record<string, unknown>,
+): string {
+  const direct = cleanText(
+    raw.customerName ??
+      raw.fullName ??
+      raw.name ??
+      raw.recipientName ??
+      raw.buyerName ??
+      customerObj.fullName ??
+      customerObj.name ??
+      shippingObj.fullName ??
+      shippingObj.name ??
+      shippingObj.recipientName,
+    140,
+  );
+  if (direct) return direct;
+
+  const first = cleanText(
+    raw.firstName ??
+      raw.firstname ??
+      raw.fname ??
+      customerObj.firstName ??
+      customerObj.firstname ??
+      customerObj.fname ??
+      shippingObj.firstName ??
+      shippingObj.firstname,
+    70,
+  );
+  const last = cleanText(
+    raw.lastName ??
+      raw.lastname ??
+      raw.lname ??
+      customerObj.lastName ??
+      customerObj.lastname ??
+      customerObj.lname ??
+      shippingObj.lastName ??
+      shippingObj.lastname,
+    70,
+  );
+  return [first, last].filter(Boolean).join(' ').trim();
+}
+
+function formatAddress(
+  raw: Record<string, unknown>,
+  customerObj: Record<string, unknown>,
+  shippingObj: Record<string, unknown>,
+  shippingMethod: AdminOrder['shippingMethod'],
+): string {
+  const directCandidate =
+    raw.shippingAddress ??
+    raw.fullAddress ??
+    raw.deliveryAddress ??
+    raw.address ??
+    shippingObj.fullAddress ??
+    shippingObj.address ??
+    customerObj.fullAddress ??
+    customerObj.address;
+
+  if (typeof directCandidate === 'string') {
+    const cleaned = cleanText(directCandidate, 300);
+    if (cleaned) return cleaned;
+  }
+
+  const addrObj =
+    directCandidate && typeof directCandidate === 'object'
+      ? (directCandidate as Record<string, unknown>)
+      : shippingObj;
+
+  const parts = [
+    cleanText(addrObj.addressLine ?? addrObj.street ?? addrObj.houseNo ?? addrObj.detail ?? raw.addressLine, 160),
+    cleanText(addrObj.subdistrict ?? addrObj.tambon ?? raw.subdistrict ?? raw.tambon, 60),
+    cleanText(addrObj.district ?? addrObj.amphoe ?? raw.district ?? raw.amphoe, 60),
+    cleanText(addrObj.province ?? raw.province, 60),
+    cleanText(addrObj.postalCode ?? addrObj.zipCode ?? addrObj.zip ?? raw.postalCode ?? raw.zipCode, 20),
+  ].filter(Boolean);
+
+  if (parts.length > 0) {
+    return parts.join(' ').slice(0, 300);
+  }
+
+  return shippingMethod.includes('หน้าร้าน')
+    ? 'วิทยาลัยอาชีวศึกษาเอเซีย (ร้านอยู่ภายในโรงเรียน)'
+    : '-';
+}
+
 function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrder | null {
   if (!body || typeof body !== 'object') return null;
   const raw = body as Record<string, unknown>;
@@ -300,20 +488,31 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     raw.customer && typeof raw.customer === 'object'
       ? (raw.customer as Record<string, unknown>)
       : {};
+  const shippingObj =
+    raw.shipping && typeof raw.shipping === 'object'
+      ? (raw.shipping as Record<string, unknown>)
+      : {};
 
-  const customerName = cleanText(
-    raw.customerName ?? raw.name ?? customerObj.name ?? customerObj.fullName,
-    140,
-  );
+  const customerName = formatFullName(raw, customerObj, shippingObj);
   if (!customerName) return null;
 
   const rawItems = Array.isArray(raw.items)
     ? raw.items
     : Array.isArray(raw.cart)
       ? raw.cart
-      : Array.isArray(raw.products)
-        ? raw.products
-        : [];
+      : Array.isArray(raw.cartItems)
+        ? raw.cartItems
+        : Array.isArray(raw.orderItems)
+          ? raw.orderItems
+          : Array.isArray(raw.products)
+            ? raw.products
+            : Array.isArray(raw.lineItems)
+              ? raw.lineItems
+              : Array.isArray(raw.inventoryItems)
+                ? raw.inventoryItems
+                : Array.isArray(raw.inventory)
+                  ? raw.inventory
+                  : [];
 
   const items: OrderItem[] = [];
   for (const entry of rawItems.slice(0, 50)) {
@@ -322,22 +521,51 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     const productObj =
       item.product && typeof item.product === 'object'
         ? (item.product as Record<string, unknown>)
-        : {};
-    const name = cleanText(item.name ?? item.title ?? productObj.name, 160);
+        : item.inventory && typeof item.inventory === 'object'
+          ? (item.inventory as Record<string, unknown>)
+          : {};
+    const name = cleanText(
+      item.name ?? item.productName ?? item.title ?? item.itemName ?? productObj.name ?? productObj.title,
+      160,
+    );
     if (!name) continue;
-    const sku = cleanText(item.sku ?? item.id ?? productObj.sku ?? productObj.id, 40, 'EXT-GEAR');
+    const sku = cleanText(
+      item.sku ??
+        item.code ??
+        item.productCode ??
+        item.itemCode ??
+        item.id ??
+        productObj.sku ??
+        productObj.code ??
+        productObj.id,
+      40,
+      'INV-GEAR',
+    );
     const category = cleanText(
-      item.category ?? productObj.category,
+      item.category ?? item.type ?? productObj.category,
       80,
       'อุปกรณ์เสริมคอมพิวเตอร์',
     );
-    const quantity = Math.round(toSafeNumber(item.quantity ?? item.qty, 1, 999, 1));
-    const unitPriceTHB = toSafeNumber(
-      item.unitPriceTHB ?? item.unitPrice ?? item.priceTHB ?? item.price ?? productObj.priceTHB,
-      0,
-      1_000_000,
-      0,
+    const quantity = Math.round(
+      toSafeNumber(item.quantity ?? item.qty ?? item.amount ?? item.count, 1, 999, 1),
     );
+    const rawUnitPrice =
+      item.unitPriceTHB ??
+      item.unitPrice ??
+      item.priceTHB ??
+      item.price ??
+      item.salePrice ??
+      productObj.unitPriceTHB ??
+      productObj.priceTHB ??
+      productObj.price;
+    const rawLineTotal = toSafeNumber(item.totalPrice ?? item.subtotal, 0, 10_000_000, 0);
+    const unitPriceTHB =
+      rawUnitPrice !== undefined
+        ? toSafeNumber(rawUnitPrice, 0, 1_000_000, 0)
+        : quantity > 0
+          ? Math.round(rawLineTotal / quantity)
+          : 0;
+
     items.push({sku, name, category, quantity, unitPriceTHB});
   }
 
@@ -373,23 +601,34 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
   );
 
   const customerPhone = cleanText(
-    raw.customerPhone ?? raw.phone ?? customerObj.phone,
+    raw.customerPhone ??
+      raw.phone ??
+      raw.tel ??
+      raw.mobile ??
+      raw.phoneNumber ??
+      customerObj.phone ??
+      customerObj.tel ??
+      customerObj.mobile ??
+      shippingObj.phone ??
+      shippingObj.tel,
     40,
     '-',
   );
   const customerContact = cleanText(
-    raw.customerContact ?? raw.contactLineOrEmail ?? raw.lineId ?? raw.email ?? customerObj.email,
+    raw.customerContact ??
+      raw.contactLineOrEmail ??
+      raw.lineId ??
+      raw.line ??
+      raw.email ??
+      raw.contact ??
+      customerObj.lineId ??
+      customerObj.email ??
+      shippingObj.email,
     120,
     '-',
   );
-  const shippingMethod = normalizeShippingMethod(raw.shippingMethod ?? raw.deliveryMethod);
-  const shippingAddress = cleanText(
-    raw.shippingAddress ?? raw.address ?? customerObj.address,
-    300,
-    shippingMethod.includes('หน้าร้าน')
-      ? 'วิทยาลัยอาชีวศึกษาเอเซีย (ร้านอยู่ภายในโรงเรียน)'
-      : '-',
-  );
+  const shippingMethod = normalizeShippingMethod(raw.shippingMethod ?? raw.deliveryMethod ?? shippingObj.method);
+  const shippingAddress = formatAddress(raw, customerObj, shippingObj, shippingMethod);
 
   const subtotal = items.reduce((s, i) => s + i.quantity * i.unitPriceTHB, 0);
   const discountTHB = toSafeNumber(raw.discountTHB ?? raw.discount, 0, subtotal, 0);
@@ -469,7 +708,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   if (origin && isAllowedOrigin(origin, host)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, x-connection-key, x-webhook-secret, Authorization',
@@ -510,7 +749,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    const orders = readOrders();
+    const orders = await readOrders();
     sendJson(res, 200, {ok: true, orders});
     return;
   }
@@ -560,49 +799,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    const existing = readOrders();
+    const existing = await readOrders();
     const deduped = existing.filter((o) => o.id !== order.id);
     const updated = [order, ...deduped];
-    writeOrders(updated);
+    await writeOrders(updated);
 
     sendJson(res, 201, {ok: true, order});
-    return;
-  }
-
-  if (req.method === 'DELETE') {
-    if (!isSameOriginAdminBrowser(req)) {
-      const providedKey = extractConnectionKey(req);
-      if (!verifyConnectionKey(providedKey)) {
-        sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
-        return;
-      }
-    }
-
-    let rawId = req.query?.id;
-    if (!rawId && req.url) {
-      try {
-        const parsedUrl = new URL(req.url, 'http://localhost');
-        rawId = parsedUrl.searchParams.get('id') || undefined;
-      } catch {
-        // Ignore URL parse errors
-      }
-    }
-    const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
-    const targetId = cleanText(idValue, 40);
-    if (!targetId) {
-      sendJson(res, 400, {ok: false, error: 'กรุณาระบุรหัสคำสั่งซื้อที่ต้องการลบ'});
-      return;
-    }
-
-    const existing = readOrders();
-    const updated = existing.filter((o) => o.id !== targetId);
-    if (updated.length === existing.length) {
-      sendJson(res, 404, {ok: false, error: 'ไม่พบคำสั่งซื้อที่ระบุ'});
-      return;
-    }
-
-    writeOrders(updated);
-    sendJson(res, 200, {ok: true, deletedId: targetId});
     return;
   }
 
