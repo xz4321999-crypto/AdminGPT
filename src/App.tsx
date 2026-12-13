@@ -382,7 +382,7 @@ export default function App() {
             </button>
           </div>
         </div>
-        <div className="h-[2px] w-full rgb-hairline-top opacity-80" />
+        <div className="h-[3px] w-full rgb-hairline-top" />
       </header>
 
       {/* Main Content Workspace */}
@@ -512,6 +512,7 @@ export default function App() {
 
         {/* Search & Filter Controls */}
         <section className="rounded-xl bg-[#132942] border border-[#f0b940]/40 overflow-hidden">
+          <div className="h-[2px] w-full rgb-hairline-top opacity-90" />
           <div className="p-5 border-b border-[#f0b940]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 text-[#CBD5E1] absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -778,8 +779,9 @@ export default function App() {
       </main>
 
       {/* Quiet Footer */}
-      <footer className="no-print border-t border-[#f0b940]/25 bg-[#060f19] py-6 px-4 sm:px-6 lg:px-8">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-[#CBD5E1]">
+      <footer className="no-print bg-[#060f19]">
+        <div className="h-[2px] w-full rgb-hairline-top opacity-75" />
+        <div className="py-6 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-[#CBD5E1]">
           <div>
             <span className="font-semibold text-white">{STORE_IDENTITY.name}</span> · {STORE_IDENTITY.location}
           </div>

@@ -36,9 +36,71 @@
   }
 }
 
-/* Subtle RGB hairline accent for brand identity */
+/* Continuous GPU-composited flowing RGB light accent */
+@keyframes rgb-slide {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0%, 0, 0);
+  }
+}
+
+@keyframes rgb-beam {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  100% {
+    transform: translate3d(520%, 0, 0);
+  }
+}
+
 .rgb-hairline-top {
-  background: linear-gradient(90deg, #00e5ff 0%, #f0b940 50%, #d946ef 100%);
+  position: relative;
+  overflow: hidden;
+  background-color: #091522;
+  box-shadow: 0 0 12px rgba(0, 229, 255, 0.4), 0 0 18px rgba(217, 70, 239, 0.25);
+}
+
+.rgb-hairline-top::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 200%;
+  height: 100%;
+  background: linear-gradient(
+    90deg,
+    #00e5ff 0%,
+    #2196f3 10%,
+    #d946ef 20%,
+    #f0b940 30%,
+    #22c55e 40%,
+    #00e5ff 50%,
+    #2196f3 60%,
+    #d946ef 70%,
+    #f0b940 80%,
+    #22c55e 90%,
+    #00e5ff 100%
+  );
+  animation: rgb-slide 2.8s linear infinite;
+  will-change: transform;
+}
+
+.rgb-hairline-top::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 22%;
+  height: 100%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.95) 50%,
+    transparent 100%
+  );
+  animation: rgb-beam 2.2s linear infinite;
+  will-change: transform;
 }
 
 /* Custom dark scrollbar */
@@ -119,5 +181,13 @@
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .rgb-hairline-top::before {
+    animation: rgb-slide 2.8s linear infinite !important;
+  }
+
+  .rgb-hairline-top::after {
+    animation: rgb-beam 2.2s linear infinite !important;
   }
 }
