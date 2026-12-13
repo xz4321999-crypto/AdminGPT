@@ -79,29 +79,43 @@ function writeBridgeAuth(auth: StoredBridgeAuth): void {
   fs.writeFileSync(BRIDGE_AUTH_FILE, JSON.stringify(auth, null, 2), 'utf8');
 }
 
+function getEnvSecrets(): string[] {
+  return [
+    process.env.ADMIN_CONNECTION_KEY,
+    process.env.ADMIN_WEBHOOK_SECRET,
+    process.env.WEBHOOK_SECRET,
+  ]
+    .map((val) => (typeof val === 'string' ? val.trim() : ''))
+    .filter(Boolean);
+}
+
 function getBridgeAuthState(): {
+  ok: true;
+  status: 'ready';
   configured: boolean;
   source: 'env' | 'claimed' | 'unconfigured';
 } {
-  if (process.env.WEBHOOK_SECRET?.trim()) {
-    return {configured: true, source: 'env'};
+  if (getEnvSecrets().length > 0) {
+    return {ok: true, status: 'ready', configured: true, source: 'env'};
   }
   if (readBridgeAuth()) {
-    return {configured: true, source: 'claimed'};
+    return {ok: true, status: 'ready', configured: true, source: 'claimed'};
   }
-  return {configured: false, source: 'unconfigured'};
+  return {ok: true, status: 'ready', configured: false, source: 'unconfigured'};
 }
 
 function verifyConnectionKey(providedKey: string): boolean {
   const cleanProvided = providedKey.trim();
   if (!cleanProvided) return false;
 
-  const envSecret = process.env.WEBHOOK_SECRET?.trim();
-  if (envSecret) {
-    const expectedBuf = Buffer.from(envSecret, 'utf8');
+  const envSecrets = getEnvSecrets();
+  if (envSecrets.length > 0) {
     const providedBuf = Buffer.from(cleanProvided, 'utf8');
-    if (expectedBuf.length !== providedBuf.length) return false;
-    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+    return envSecrets.some((expected) => {
+      const expectedBuf = Buffer.from(expected, 'utf8');
+      if (expectedBuf.length !== providedBuf.length) return false;
+      return crypto.timingSafeEqual(expectedBuf, providedBuf);
+    });
   }
 
   const stored = readBridgeAuth();
@@ -412,20 +426,20 @@ async function startServer() {
     res.json({ok: true});
   });
 
-  // Get all persisted orders (cross-origin callers must present valid connection key)
+  // Get all persisted orders (cross-origin or explicit-key callers must present valid connection key)
   app.get('/api/orders', (req: Request, res: Response) => {
     const origin = req.header('origin');
+    const provided = extractConnectionKey(req);
     const isCrossOrigin = Boolean(origin && !isSameHostOrigin(req));
-    if (isCrossOrigin) {
-      const provided = extractConnectionKey(req);
+    if (provided || isCrossOrigin) {
       if (!verifyConnectionKey(provided)) {
-        res.status(401).json({error: 'รหัสเชื่อมต่อไม่ถูกต้อง กรุณาระบุรหัสเชื่อมต่อให้ถูกต้อง'});
+        res.status(401).json({ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง กรุณาระบุรหัสเชื่อมต่อให้ถูกต้อง'});
         return;
       }
     }
 
     const orders = readOrders();
-    res.json({orders});
+    res.json({ok: true, orders});
   });
 
   // Receive & persist order from https://gg-six-sepia.vercel.app/ or Admin UI

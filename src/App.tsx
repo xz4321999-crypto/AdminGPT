@@ -43,9 +43,17 @@ export default function App() {
     try {
       const res = await fetch('/api/bridge/status');
       if (!res.ok) return;
-      const data = (await res.json()) as BridgeStatus;
+      const data = (await res.json()) as Partial<BridgeStatus> & {
+        ok?: boolean;
+        status?: string;
+      };
       if (typeof data.configured === 'boolean') {
-        setBridgeStatus(data);
+        setBridgeStatus({
+          configured: data.configured,
+          source: data.source || 'env',
+        });
+      } else if (data.ok === true && data.status === 'ready') {
+        setBridgeStatus({configured: true, source: 'env'});
       }
     } catch {
       // Ignore network errors
@@ -56,13 +64,20 @@ export default function App() {
     if (showSpinner) setIsSyncing(true);
     try {
       const res = await fetch('/api/orders');
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (showSpinner) {
+          setIncomingBanner('ไม่สามารถดึงรายการคำสั่งซื้อจาก /api/orders ได้ในขณะนี้');
+        }
+        return;
+      }
       const data = await res.json();
       if (Array.isArray(data.orders)) {
         setOrders(data.orders as AdminOrder[]);
       }
     } catch {
-      // Keep current state if transient network error occurs
+      if (showSpinner) {
+        setIncomingBanner('ไม่สามารถเชื่อมต่อ /api/orders ได้');
+      }
     } finally {
       if (showSpinner) setIsSyncing(false);
     }
