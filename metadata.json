@@ -1,0 +1,6 @@
+{
+  "name": "GEAR PRO STORE — Admin Order & A4 Receipt System",
+  "description": "ระบบผู้ดูแลร้าน GEAR PRO STORE สำหรับจัดการคำสั่งซื้ออุปกรณ์คอมพิวเตอร์และเกมมิ่งเกียร์ พร้อมออกใบเสร็จรับเงิน PDF และสั่งพิมพ์ขนาด A4",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
