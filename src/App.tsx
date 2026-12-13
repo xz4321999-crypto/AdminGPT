@@ -1,10 +1,12 @@
-import {useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useState, type FormEvent} from 'react';
 import {
   CheckCircle2,
   Clock,
   ExternalLink,
   FileText,
+  KeyRound,
   Plus,
+  RefreshCw,
   Search,
   ShoppingBag,
   Wallet,
@@ -15,12 +17,180 @@ import {ReceiptModal} from './components/ReceiptModal';
 import {INITIAL_ADMIN_ORDERS, STORE_IDENTITY} from './data/orders';
 import type {AdminOrder, PaymentStatus} from './types/orders';
 
+interface BridgeStatus {
+  configured: boolean;
+  source: 'env' | 'claimed' | 'unconfigured';
+}
+
 export default function App() {
   const [orders, setOrders] = useState<AdminOrder[]>(INITIAL_ADMIN_ORDERS);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | PaymentStatus>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'web'>('all');
   const [selectedOrderForReceipt, setSelectedOrderForReceipt] = useState<AdminOrder | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [incomingBanner, setIncomingBanner] = useState<string | null>(null);
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>({
+    configured: true,
+    source: 'claimed',
+  });
+  const [inlineSetupKey, setInlineSetupKey] = useState('');
+  const [isSavingInlineKey, setIsSavingInlineKey] = useState(false);
+  const [inlineSetupError, setInlineSetupError] = useState<string | null>(null);
+
+  const fetchBridgeStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/bridge/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as BridgeStatus;
+      if (typeof data.configured === 'boolean') {
+        setBridgeStatus(data);
+      }
+    } catch {
+      // Ignore network errors
+    }
+  }, []);
+
+  const fetchOrdersFromServer = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setIsSyncing(true);
+    try {
+      const res = await fetch('/api/orders');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.orders)) {
+        setOrders(data.orders as AdminOrder[]);
+      }
+    } catch {
+      // Keep current state if transient network error occurs
+    } finally {
+      if (showSpinner) setIsSyncing(false);
+    }
+  }, []);
+
+  const ingestExternalOrderPayload = useCallback(
+    async (payload: unknown, connectionKey?: string) => {
+      try {
+        const headers: Record<string, string> = {'Content-Type': 'application/json'};
+        if (connectionKey) {
+          headers['x-connection-key'] = connectionKey;
+        }
+        const res = await fetch('/api/orders', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setIncomingBanner(data.error || 'รหัสเชื่อมต่อไม่ถูกต้อง ระบบปฏิเสธคำสั่งซื้อ');
+          return;
+        }
+        if (data.order) {
+          const saved = data.order as AdminOrder;
+          setOrders((prev) => [saved, ...prev.filter((o) => o.id !== saved.id)]);
+          setIncomingBanner(
+            `ได้รับคำสั่งซื้อใหม่ ${saved.id} จาก ${saved.customerName} (${saved.source || 'gg-six-sepia.vercel.app'})`,
+          );
+        }
+      } catch {
+        // Ignore malformed/unreachable external payload
+      }
+    },
+    [],
+  );
+
+  // Load bridge status & persisted orders on mount + poll every 8 seconds
+  useEffect(() => {
+    fetchBridgeStatus();
+    fetchOrdersFromServer(false);
+    const interval = window.setInterval(() => {
+      fetchOrdersFromServer(false);
+    }, 8000);
+    return () => window.clearInterval(interval);
+  }, [fetchBridgeStatus, fetchOrdersFromServer]);
+
+  // Listen for URL query (?order=JSON&key=...) or postMessage from https://gg-six-sepia.vercel.app/
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const orderParam = params.get('order');
+    const keyParam = params.get('key') || undefined;
+    if (orderParam) {
+      try {
+        const parsed = JSON.parse(orderParam) as Record<string, unknown>;
+        const embeddedKey =
+          typeof parsed?.connectionKey === 'string' ? parsed.connectionKey : keyParam;
+        ingestExternalOrderPayload(
+          {
+            ...(typeof parsed === 'object' && parsed !== null ? parsed : {}),
+            source: 'gg-six-sepia.vercel.app',
+          },
+          embeddedKey,
+        );
+        params.delete('order');
+        params.delete('key');
+        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+        window.history.replaceState({}, '', nextUrl);
+      } catch {
+        // Ignore invalid query JSON
+      }
+    }
+
+    const handleMessage = (event: MessageEvent) => {
+      if (
+        event.origin !== 'https://gg-six-sepia.vercel.app' &&
+        event.origin !== window.location.origin
+      ) {
+        return;
+      }
+      if (!event.data || typeof event.data !== 'object') return;
+      const msg = event.data as Record<string, unknown>;
+      const payload = msg.type === 'GEARPRO_ORDER' && msg.order ? msg.order : msg;
+      const msgKey =
+        typeof msg.connectionKey === 'string'
+          ? msg.connectionKey
+          : typeof (payload as Record<string, unknown>)?.connectionKey === 'string'
+            ? ((payload as Record<string, unknown>).connectionKey as string)
+            : undefined;
+      if (typeof payload === 'object' && payload !== null) {
+        ingestExternalOrderPayload(
+          {
+            ...(payload as Record<string, unknown>),
+            source: 'gg-six-sepia.vercel.app',
+          },
+          msgKey,
+        );
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [ingestExternalOrderPayload]);
+
+  const handleInlineSetupSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!inlineSetupKey.trim()) return;
+    setIsSavingInlineKey(true);
+    setInlineSetupError(null);
+    try {
+      const res = await fetch('/api/bridge/setup', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({key: inlineSetupKey.trim()}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setInlineSetupError(data.error || 'ไม่สามารถตั้งค่ารหัสเชื่อมต่อได้');
+        return;
+      }
+      setInlineSetupKey('');
+      await fetchBridgeStatus();
+      setIncomingBanner('ตั้งค่ารหัสเชื่อมต่อระหว่างสองเว็บสำเร็จแล้ว พร้อมรับคำสั่งซื้ออย่างปลอดภัย');
+    } catch {
+      setInlineSetupError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
+    } finally {
+      setIsSavingInlineKey(false);
+    }
+  };
 
   const calcOrderTotal = (order: AdminOrder) => {
     const subtotal = order.items.reduce((sum, i) => sum + i.quantity * i.unitPriceTHB, 0);
@@ -31,11 +201,13 @@ export default function App() {
     const paidOrders = orders.filter((o) => o.paymentStatus === 'paid');
     const pendingOrders = orders.filter((o) => o.paymentStatus === 'pending');
     const totalRevenue = paidOrders.reduce((sum, o) => sum + calcOrderTotal(o), 0);
+    const webOrdersCount = orders.filter((o) => o.source === 'gg-six-sepia.vercel.app').length;
     return {
       totalRevenue,
       totalCount: orders.length,
       paidCount: paidOrders.length,
       pendingCount: pendingOrders.length,
+      webOrdersCount,
     };
   }, [orders]);
 
@@ -43,6 +215,7 @@ export default function App() {
     const q = searchQuery.trim().toLowerCase();
     return orders.filter((order) => {
       if (statusFilter !== 'all' && order.paymentStatus !== statusFilter) return false;
+      if (sourceFilter === 'web' && order.source !== 'gg-six-sepia.vercel.app') return false;
       if (!q) return true;
       const itemMatch = order.items.some(
         (item) => item.name.toLowerCase().includes(q) || item.sku.toLowerCase().includes(q),
@@ -55,20 +228,48 @@ export default function App() {
         itemMatch
       );
     });
-  }, [orders, searchQuery, statusFilter]);
+  }, [orders, searchQuery, statusFilter, sourceFilter]);
 
-  const handleMarkAsPaid = (orderId: string) => {
+  const handleMarkAsPaid = async (orderId: string) => {
     setOrders((prev) =>
       prev.map((o) => (o.id === orderId ? {...o, paymentStatus: 'paid'} : o)),
     );
     setSelectedOrderForReceipt((prev) =>
       prev && prev.id === orderId ? {...prev, paymentStatus: 'paid'} : prev,
     );
+    try {
+      await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({paymentStatus: 'paid'}),
+      });
+    } catch {
+      // Optimistic state kept
+    }
   };
 
-  const handleCreateOrder = (newOrder: AdminOrder) => {
-    setOrders((prev) => [newOrder, ...prev]);
-    setSelectedOrderForReceipt(newOrder);
+  const handleCreateOrder = async (newOrder: AdminOrder) => {
+    const orderWithSource: AdminOrder = {...newOrder, source: 'admin-dashboard'};
+    try {
+      const res = await fetch('/api/orders', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(orderWithSource),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.order) {
+          const saved = data.order as AdminOrder;
+          setOrders((prev) => [saved, ...prev.filter((o) => o.id !== saved.id)]);
+          setSelectedOrderForReceipt(saved);
+          return;
+        }
+      }
+    } catch {
+      // Fallback to local state update
+    }
+    setOrders((prev) => [orderWithSource, ...prev]);
+    setSelectedOrderForReceipt(orderWithSource);
   };
 
   const renderStatus = (status: PaymentStatus) => {
@@ -171,8 +372,8 @@ export default function App() {
 
       {/* Main Content Workspace */}
       <main className="no-print flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-        {/* Page Heading */}
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-[#f0b940]/25 pb-5">
+        {/* Page Heading & Storefront Webhook Controls */}
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-[#f0b940]/25 pb-5">
           <div>
             <p className="text-xs font-mono text-[#00e5ff]">
               ADMIN ORDER & A4 RECEIPT CONSOLE
@@ -181,13 +382,71 @@ export default function App() {
               แดชบอร์ดจัดการคำสั่งซื้อและออกใบเสร็จรับเงิน
             </h1>
             <p className="text-sm text-[#CBD5E1] mt-1">
-              {STORE_IDENTITY.location} · กดปุ่ม "สร้างใบเสร็จ" ในแต่ละคำสั่งซื้อเพื่อดูตัวอย่างขนาด A4 ดาวน์โหลด PDF หรือสั่งพิมพ์ได้ทันที
+              {STORE_IDENTITY.location} · รองรับรับคำสั่งซื้ออัตโนมัติจากเว็บ gg-six-sepia.vercel.app และออกใบเสร็จ PDF ขนาด A4
             </p>
           </div>
-          <div className="text-xs font-mono text-[#CBD5E1]">
-            อัปเดตข้อมูลล่าสุด: {orders[0]?.orderDate}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => fetchOrdersFromServer(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#132942] border border-[#f0b940]/35 text-xs font-medium text-[#CBD5E1] hover:text-white hover:border-[#00e5ff] transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-[#00e5ff]' : ''}`} />
+              <span>ซิงก์คำสั่งซื้อ</span>
+            </button>
           </div>
         </div>
+
+        {!bridgeStatus.configured && (
+          <form
+            onSubmit={handleInlineSetupSubmit}
+            className="p-5 rounded-xl bg-[#132942] border border-[#f0b940] flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+          >
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-bold text-[#f0b940]">
+                <KeyRound className="w-4 h-4 shrink-0" />
+                <span>ตั้งค่ารหัสเชื่อมต่อระหว่างสองเว็บ (ครั้งแรกก่อนรับข้อมูล)</span>
+              </div>
+              <p className="text-xs text-[#CBD5E1]">
+                กรุณากำหนดรหัสเชื่อมต่อเพื่อบังคับยืนยันตัวตนทุกครั้งที่เว็บ gg-six-sepia.vercel.app ส่งข้อมูลเข้ามา
+              </p>
+              {inlineSetupError && (
+                <p className="text-xs text-[#d946ef]">{inlineSetupError}</p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                type="text"
+                required
+                minLength={6}
+                value={inlineSetupKey}
+                onChange={(e) => setInlineSetupKey(e.target.value)}
+                placeholder="กรอกรหัสเชื่อมต่อ..."
+                className="w-56 px-3.5 py-2 rounded-md bg-[#091522] border border-[#f0b940]/45 text-sm font-mono text-white placeholder-[#CBD5E1]/50 focus:outline-none focus:border-[#00e5ff]"
+              />
+              <button
+                type="submit"
+                disabled={isSavingInlineKey}
+                className="px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                {isSavingInlineKey ? 'กำลังบันทึก...' : 'บันทึกรหัสเชื่อมต่อ'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {incomingBanner && (
+          <div className="p-4 rounded-xl bg-[#132942] border border-[#00e5ff] flex items-center justify-between gap-4 text-xs sm:text-sm text-[#00e5ff]">
+            <span>{incomingBanner}</span>
+            <button
+              type="button"
+              onClick={() => setIncomingBanner(null)}
+              className="text-xs text-[#CBD5E1] hover:text-white cursor-pointer shrink-0"
+            >
+              รับทราบ
+            </button>
+          </div>
+        )}
 
         {/* 4 Summary Cards */}
         <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" aria-label="Order Summary">
@@ -250,50 +509,89 @@ export default function App() {
               />
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 p-1 rounded-lg bg-[#091522] border border-[#f0b940]/25">
-              {(
-                [
-                  {id: 'all', label: `ทั้งหมด (${orders.length})`},
-                  {id: 'paid', label: `ชำระเงินแล้ว (${summary.paidCount})`},
-                  {id: 'pending', label: `รอตรวจสอบ (${summary.pendingCount})`},
-                  {
-                    id: 'cancelled',
-                    label: `ยกเลิก (${orders.filter((o) => o.paymentStatus === 'cancelled').length})`,
-                  },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={`px-3.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    statusFilter === tab.id
-                      ? 'bg-[#f0b940] text-[#091522] font-bold'
-                      : 'text-[#CBD5E1] hover:text-white'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-[#091522] border border-[#f0b940]/25">
+                {(
+                  [
+                    {id: 'all', label: `ทั้งหมด (${orders.length})`},
+                    {id: 'paid', label: `ชำระเงินแล้ว (${summary.paidCount})`},
+                    {id: 'pending', label: `รอตรวจสอบ (${summary.pendingCount})`},
+                    {
+                      id: 'cancelled',
+                      label: `ยกเลิก (${orders.filter((o) => o.paymentStatus === 'cancelled').length})`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setStatusFilter(tab.id)}
+                    className={`px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      statusFilter === tab.id
+                        ? 'bg-[#f0b940] text-[#091522] font-bold'
+                        : 'text-[#CBD5E1] hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSourceFilter((prev) => (prev === 'all' ? 'web' : 'all'))}
+                className={`px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  sourceFilter === 'web'
+                    ? 'bg-[#00e5ff] text-[#091522] border-[#00e5ff] font-bold'
+                    : 'bg-[#091522] text-[#CBD5E1] border-[#f0b940]/25 hover:border-[#00e5ff]'
+                }`}
+              >
+                จากเว็บหน้าร้าน ({summary.webOrdersCount})
+              </button>
             </div>
           </div>
 
           {/* Desktop Orders Table */}
           {filteredOrders.length === 0 ? (
-            <div className="p-12 text-center space-y-3">
-              <p className="text-base font-semibold text-white">ไม่พบคำสั่งซื้อที่ตรงกับเงื่อนไข</p>
-              <p className="text-xs text-[#CBD5E1]">ลองเปลี่ยนคำค้นหาหรือรีเซ็ตตัวกรองสถานะ</p>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setStatusFilter('all');
-                }}
-                className="px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer"
-              >
-                แสดงคำสั่งซื้อทั้งหมด
-              </button>
-            </div>
+            orders.length === 0 ? (
+              <div className="p-12 text-center space-y-4">
+                <ShoppingBag className="w-10 h-10 text-[#f0b940]/60 mx-auto" />
+                <div className="space-y-1">
+                  <p className="text-base font-semibold text-white">
+                    ยังไม่มีประวัติการสั่งซื้อ — รอรับคำสั่งซื้อใหม่
+                  </p>
+                  <p className="text-xs text-[#CBD5E1] max-w-md mx-auto">
+                    ยอดขายและรายการคำสั่งซื้อทั้งหมดถูกรีเซ็ตเป็นศูนย์แล้ว ระบบพร้อมรับคำสั่งซื้อใหม่จากเว็บ{' '}
+                    <span className="text-[#00e5ff]">gg-six-sepia.vercel.app</span> ทันที
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setIsCreateModalOpen(true)}
+                    className="px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] cursor-pointer"
+                  >
+                    สร้างคำสั่งซื้อใหม่
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="p-12 text-center space-y-3">
+                <p className="text-base font-semibold text-white">ไม่พบคำสั่งซื้อที่ตรงกับเงื่อนไข</p>
+                <p className="text-xs text-[#CBD5E1]">ลองเปลี่ยนคำค้นหาหรือรีเซ็ตตัวกรองสถานะ</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setStatusFilter('all');
+                    setSourceFilter('all');
+                  }}
+                  className="px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer"
+                >
+                  แสดงคำสั่งซื้อทั้งหมด
+                </button>
+              </div>
+            )
           ) : (
             <>
               <div className="hidden lg:block overflow-x-auto">
@@ -322,6 +620,11 @@ export default function App() {
                             <div className="text-xs font-mono text-[#CBD5E1]">
                               {order.receiptNumber}
                             </div>
+                            {order.source === 'gg-six-sepia.vercel.app' && (
+                              <div className="text-[11px] text-[#00e5ff] mt-0.5">
+                                จากเว็บ gg-six-sepia.vercel.app
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-4 px-4 align-top text-xs text-[#CBD5E1] whitespace-nowrap">
@@ -399,6 +702,11 @@ export default function App() {
                         <div>
                           <div className="font-mono text-sm font-bold text-white">{order.id}</div>
                           <div className="text-xs text-[#CBD5E1]">{order.orderDate}</div>
+                          {order.source === 'gg-six-sepia.vercel.app' && (
+                            <div className="text-[11px] text-[#00e5ff] mt-0.5">
+                              จากเว็บ gg-six-sepia.vercel.app
+                            </div>
+                          )}
                         </div>
                         {renderStatus(order.paymentStatus)}
                       </div>

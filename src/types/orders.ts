@@ -25,6 +25,7 @@ export interface AdminOrder {
   discountLabel?: string;
   shippingFeeTHB: number;
   notes?: string;
+  source?: string;
 }
 
 export interface StoreIdentity {
