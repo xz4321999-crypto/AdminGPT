@@ -4,14 +4,17 @@ import express, {type Request, type Response} from 'express';
 import bridgeSetupHandler from './api/bridge/setup.ts';
 import bridgeStatusHandler from './api/bridge/status.ts';
 import ordersHandler from './api/orders.ts';
+import importPdfHandler from './api/orders/import-pdf.ts';
 import orderStatusHandler from './api/orders/[id]/status.ts';
+import receiptHandler from './api/receipt.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({limit: '100kb'}));
+  app.use(express.raw({type: ['application/pdf', 'multipart/form-data'], limit: '8mb'}));
+  app.use(express.json({limit: '8mb'}));
 
   app.all('/api/bridge/status', (req: Request, res: Response) => {
     bridgeStatusHandler(req, res);
@@ -21,8 +24,16 @@ async function startServer() {
     void bridgeSetupHandler(req, res);
   });
 
+  app.all('/api/orders/import-pdf', (req: Request, res: Response) => {
+    void importPdfHandler(req, res);
+  });
+
   app.all('/api/orders', (req: Request, res: Response) => {
     void ordersHandler(req, res);
+  });
+
+  app.all('/api/receipt', (req: Request, res: Response) => {
+    void receiptHandler(req, res);
   });
 
   app.all('/api/orders/:id/status', (req: Request, res: Response) => {

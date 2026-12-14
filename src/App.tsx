@@ -1,9 +1,19 @@
-import {useCallback, useEffect, useMemo, useState, type FormEvent} from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from 'react';
 import {
   CheckCircle2,
   Clock,
   ExternalLink,
   FileText,
+  FileUp,
   KeyRound,
   MapPin,
   Phone,
@@ -68,6 +78,17 @@ function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): Admi
   return result;
 }
 
+function isSafeSlipUrl(url?: string): boolean {
+  if (!url) return false;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 interface BridgeStatus {
   configured: boolean;
   source: 'env' | 'claimed' | 'unconfigured';
@@ -81,7 +102,13 @@ export default function App() {
   const [selectedOrderForReceipt, setSelectedOrderForReceipt] = useState<AdminOrder | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [incomingBanner, setIncomingBanner] = useState<string | null>(null);
+  const [isImportingPdf, setIsImportingPdf] = useState(false);
+  const [isDraggingPdf, setIsDraggingPdf] = useState(false);
+  const [incomingBanner, setIncomingBanner] = useState<{
+    message: string;
+    tone: 'info' | 'error';
+  } | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>({
     configured: true,
     source: 'claimed',
@@ -89,6 +116,28 @@ export default function App() {
   const [inlineSetupKey, setInlineSetupKey] = useState('');
   const [isSavingInlineKey, setIsSavingInlineKey] = useState(false);
   const [inlineSetupError, setInlineSetupError] = useState<string | null>(null);
+
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        const commaIdx = result.indexOf(',');
+        resolve(commaIdx !== -1 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์ PDF ได้'));
+      reader.readAsDataURL(blob);
+    });
+
+  const arrayBufferToBase64 = (buffer: ArrayBuffer): string => {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  };
 
   const fetchBridgeStatus = useCallback(async () => {
     try {
@@ -125,7 +174,10 @@ export default function App() {
       const res = await fetch('/api/orders');
       if (!res.ok) {
         if (showSpinner) {
-          setIncomingBanner('ไม่สามารถดึงรายการคำสั่งซื้อจาก /api/orders ได้ในขณะนี้');
+          setIncomingBanner({
+            message: 'ไม่สามารถดึงรายการคำสั่งซื้อจาก /api/orders ได้ในขณะนี้',
+            tone: 'error',
+          });
         }
         return;
       }
@@ -136,7 +188,10 @@ export default function App() {
       }
     } catch {
       if (showSpinner) {
-        setIncomingBanner('ไม่สามารถเชื่อมต่อ /api/orders ได้');
+        setIncomingBanner({
+          message: 'ไม่สามารถเชื่อมต่อ /api/orders ได้',
+          tone: 'error',
+        });
       }
     } finally {
       if (showSpinner) setIsSyncing(false);
@@ -146,6 +201,128 @@ export default function App() {
   useEffect(() => {
     saveOrderHistory(orders);
   }, [orders]);
+
+  const ingestPdfOrder = useCallback(
+    async (options: {
+      pdfBase64?: string;
+      file?: Blob;
+      buffer?: ArrayBuffer;
+      fileName?: string;
+      connectionKey?: string;
+      source?: string;
+    }) => {
+      setIsImportingPdf(true);
+      try {
+        let base64 = options.pdfBase64?.trim() || '';
+        if (!base64 && options.file) {
+          base64 = await blobToBase64(options.file);
+        } else if (!base64 && options.buffer) {
+          base64 = arrayBufferToBase64(options.buffer);
+        }
+
+        if (!base64) {
+          setIncomingBanner({
+            message: 'ไม่พบข้อมูลไฟล์ PDF ที่ต้องการนำเข้า',
+            tone: 'error',
+          });
+          return;
+        }
+
+        const headers: Record<string, string> = {'Content-Type': 'application/json'};
+        if (options.connectionKey) {
+          headers['x-connection-key'] = options.connectionKey;
+        }
+
+        const res = await fetch('/api/orders/import-pdf', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            pdfBase64: base64,
+            fileName: options.fileName || 'order.pdf',
+            ...(options.source ? {source: options.source} : {}),
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          order?: AdminOrder;
+          error?: string;
+        };
+
+        if (!res.ok || !data.order) {
+          setIncomingBanner({
+            message: data.error || 'ไม่สามารถแปลงข้อมูลจากไฟล์ PDF เป็นคำสั่งซื้อได้',
+            tone: 'error',
+          });
+          return;
+        }
+
+        const saved = data.order;
+        setOrders((prev) => [saved, ...prev.filter((o) => o.id !== saved.id)]);
+        setIncomingBanner({
+          message: `แปลงข้อมูลจากไฟล์ PDF สำเร็จ: #${saved.id} · ${saved.customerName} (${saved.items.length} รายการ)`,
+          tone: 'info',
+        });
+      } catch {
+        setIncomingBanner({
+          message: 'เกิดข้อผิดพลาดระหว่างส่งไฟล์ PDF ไปประมวลผล',
+          tone: 'error',
+        });
+      } finally {
+        setIsImportingPdf(false);
+      }
+    },
+    [],
+  );
+
+  const handlePdfFilesSelected = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList).filter(
+        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'),
+      );
+      if (files.length === 0) {
+        setIncomingBanner({
+          message: 'กรุณาเลือกไฟล์นามสกุล .pdf เท่านั้น',
+          tone: 'error',
+        });
+        return;
+      }
+
+      for (const file of files) {
+        await ingestPdfOrder({
+          file,
+          fileName: file.name,
+        });
+      }
+    },
+    [ingestPdfOrder],
+  );
+
+  const handlePdfInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void handlePdfFilesSelected(e.target.files);
+      e.target.value = '';
+    }
+  };
+
+  const handlePdfDragOver = (e: DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    if (!isDraggingPdf) setIsDraggingPdf(true);
+  };
+
+  const handlePdfDragLeave = (e: DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    if (e.currentTarget === e.target) {
+      setIsDraggingPdf(false);
+    }
+  };
+
+  const handlePdfDrop = (e: DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    setIsDraggingPdf(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void handlePdfFilesSelected(e.dataTransfer.files);
+    }
+  };
 
   const ingestExternalOrderPayload = useCallback(
     async (payload: unknown, connectionKey?: string) => {
@@ -161,15 +338,19 @@ export default function App() {
         });
         const data = await res.json();
         if (!res.ok) {
-          setIncomingBanner(data.error || 'รหัสเชื่อมต่อไม่ถูกต้อง ระบบปฏิเสธคำสั่งซื้อ');
+          setIncomingBanner({
+            message: data.error || 'รหัสเชื่อมต่อไม่ถูกต้อง ระบบปฏิเสธคำสั่งซื้อ',
+            tone: 'error',
+          });
           return;
         }
         if (data.order) {
           const saved = data.order as AdminOrder;
           setOrders((prev) => [saved, ...prev.filter((o) => o.id !== saved.id)]);
-          setIncomingBanner(
-            `ได้รับคำสั่งซื้อใหม่ ${saved.id} จาก ${saved.customerName} (${saved.source || 'gg-six-sepia.vercel.app'})`,
-          );
+          setIncomingBanner({
+            message: `ได้รับคำสั่งซื้อใหม่ ${saved.id} จาก ${saved.customerName} (${saved.source || 'gg-six-sepia.vercel.app'})`,
+            tone: 'info',
+          });
         }
       } catch {
         // Ignore malformed/unreachable external payload
@@ -188,9 +369,25 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [fetchBridgeStatus, fetchOrdersFromServer]);
 
-  // Listen for URL query (?order=JSON&key=...) or postMessage from https://gg-six-sepia.vercel.app/
+  // Listen for URL query (?order=JSON&key=... or ?receipt=GP-XXXX) or postMessage (JSON or PDF) from https://gg-six-sepia.vercel.app/
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const receiptCodeParam = params.get('receipt') || params.get('order_code');
+    if (receiptCodeParam) {
+      fetch(`/api/receipt?order_code=${encodeURIComponent(receiptCodeParam)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: {ok?: boolean; order?: AdminOrder} | null) => {
+          if (data?.ok && data.order) {
+            const loaded = data.order;
+            setOrders((prev) => mergeOrderHistory([loaded], prev));
+            setSelectedOrderForReceipt(loaded);
+          }
+        })
+        .catch(() => {
+          // Ignore deep-link fetch errors
+        });
+    }
+
     const orderParam = params.get('order') || params.get('data') || params.get('payload');
     const keyParam = params.get('key') || params.get('secret') || undefined;
     if (orderParam) {
@@ -226,27 +423,57 @@ export default function App() {
       }
       if (!event.data || typeof event.data !== 'object') return;
       const msg = event.data as Record<string, unknown>;
-      const payload = msg.type === 'GEARPRO_ORDER' && msg.order ? msg.order : msg;
       const msgKey =
         typeof msg.connectionKey === 'string'
           ? msg.connectionKey
-          : typeof (payload as Record<string, unknown>)?.connectionKey === 'string'
-            ? ((payload as Record<string, unknown>).connectionKey as string)
+          : typeof msg.secret === 'string'
+            ? msg.secret
             : undefined;
+
+      const pdfStr =
+        (typeof msg.pdfBase64 === 'string' && msg.pdfBase64) ||
+        (typeof msg.fileBase64 === 'string' && msg.fileBase64) ||
+        (typeof msg.pdfData === 'string' && msg.pdfData) ||
+        (typeof msg.pdf === 'string' && msg.pdf) ||
+        undefined;
+
+      if (
+        msg.type === 'GEARPRO_ORDER_PDF' ||
+        pdfStr ||
+        msg.file instanceof Blob ||
+        msg.pdfBytes instanceof ArrayBuffer
+      ) {
+        void ingestPdfOrder({
+          pdfBase64: pdfStr,
+          file: msg.file instanceof Blob ? msg.file : undefined,
+          buffer: msg.pdfBytes instanceof ArrayBuffer ? msg.pdfBytes : undefined,
+          fileName: typeof msg.fileName === 'string' ? msg.fileName : 'storefront-order.pdf',
+          connectionKey: msgKey,
+          source: 'gg-six-sepia.vercel.app',
+        });
+        return;
+      }
+
+      const payload = msg.type === 'GEARPRO_ORDER' && msg.order ? msg.order : msg;
+      const payloadKey =
+        msgKey ||
+        (typeof (payload as Record<string, unknown>)?.connectionKey === 'string'
+          ? ((payload as Record<string, unknown>).connectionKey as string)
+          : undefined);
       if (typeof payload === 'object' && payload !== null) {
         ingestExternalOrderPayload(
           {
             ...(payload as Record<string, unknown>),
             source: 'gg-six-sepia.vercel.app',
           },
-          msgKey,
+          payloadKey,
         );
       }
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [ingestExternalOrderPayload]);
+  }, [ingestExternalOrderPayload, ingestPdfOrder]);
 
   const handleInlineSetupSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -266,7 +493,10 @@ export default function App() {
       }
       setInlineSetupKey('');
       await fetchBridgeStatus();
-      setIncomingBanner('ตั้งค่ารหัสเชื่อมต่อระหว่างสองเว็บสำเร็จแล้ว พร้อมรับคำสั่งซื้ออย่างปลอดภัย');
+      setIncomingBanner({
+        message: 'ตั้งค่ารหัสเชื่อมต่อระหว่างสองเว็บสำเร็จแล้ว พร้อมรับคำสั่งซื้ออย่างปลอดภัย',
+        tone: 'info',
+      });
     } catch {
       setInlineSetupError('ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้');
     } finally {
@@ -275,6 +505,9 @@ export default function App() {
   };
 
   const calcOrderTotal = (order: AdminOrder) => {
+    if (typeof order.totalAmount === 'number' && Number.isFinite(order.totalAmount)) {
+      return Math.max(0, order.totalAmount);
+    }
     const subtotal = order.items.reduce((sum, i) => sum + i.quantity * i.unitPriceTHB, 0);
     return Math.max(0, subtotal - order.discountTHB + order.shippingFeeTHB);
   };
@@ -467,10 +700,27 @@ export default function App() {
               แดชบอร์ดจัดการคำสั่งซื้อและออกใบเสร็จรับเงิน
             </h1>
             <p className="text-sm text-[#CBD5E1] mt-1">
-              {STORE_IDENTITY.location} · รองรับรับคำสั่งซื้ออัตโนมัติจากเว็บ gg-six-sepia.vercel.app และออกใบเสร็จ PDF ขนาด A4
+              {STORE_IDENTITY.location} · รองรับรับคำสั่งซื้อและไฟล์ PDF อัตโนมัติจากเว็บ gg-six-sepia.vercel.app และออกใบเสร็จ PDF ขนาด A4
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <input
+              ref={pdfInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              onChange={handlePdfInputChange}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={isImportingPdf}
+              onClick={() => pdfInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#132942] border border-[#00e5ff]/55 text-xs font-semibold text-[#00e5ff] hover:bg-[#193554] hover:border-[#00e5ff] transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <FileUp className={`w-3.5 h-3.5 ${isImportingPdf ? 'animate-pulse' : ''}`} />
+              <span>{isImportingPdf ? 'กำลังอ่านไฟล์ PDF...' : 'นำเข้าไฟล์ PDF'}</span>
+            </button>
             <button
               type="button"
               onClick={() => fetchOrdersFromServer(true)}
@@ -521,8 +771,14 @@ export default function App() {
         )}
 
         {incomingBanner && (
-          <div className="p-4 rounded-xl bg-[#132942] border border-[#00e5ff] flex items-center justify-between gap-4 text-xs sm:text-sm text-[#00e5ff]">
-            <span>{incomingBanner}</span>
+          <div
+            className={`p-4 rounded-xl bg-[#132942] border flex items-center justify-between gap-4 text-xs sm:text-sm ${
+              incomingBanner.tone === 'error'
+                ? 'border-[#d946ef] text-[#f5d0fe]'
+                : 'border-[#00e5ff] text-[#00e5ff]'
+            }`}
+          >
+            <span>{incomingBanner.message}</span>
             <button
               type="button"
               onClick={() => setIncomingBanner(null)}
@@ -581,7 +837,14 @@ export default function App() {
         </section>
 
         {/* Search & Filter Controls */}
-        <section className="rounded-xl bg-[#132942] border border-[#f0b940]/40 overflow-hidden">
+        <section
+          onDragOver={handlePdfDragOver}
+          onDragLeave={handlePdfDragLeave}
+          onDrop={handlePdfDrop}
+          className={`rounded-xl bg-[#132942] border overflow-hidden transition-colors ${
+            isDraggingPdf ? 'border-[#00e5ff] ring-2 ring-[#00e5ff]/40' : 'border-[#f0b940]/40'
+          }`}
+        >
           <div className="h-[2px] w-full rgb-hairline-top opacity-90" />
           <div className="p-5 border-b border-[#f0b940]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="relative flex-1 max-w-md">
@@ -644,14 +907,25 @@ export default function App() {
                 <ShoppingBag className="w-10 h-10 text-[#f0b940]/60 mx-auto" />
                 <div className="space-y-1">
                   <p className="text-base font-semibold text-white">
-                    ยังไม่มีประวัติการสั่งซื้อ — รอรับคำสั่งซื้อใหม่
+                    {isDraggingPdf
+                      ? 'วางไฟล์ PDF ตรงนี้เพื่อแปลงเป็นประวัติการสั่งซื้อ'
+                      : 'ยังไม่มีประวัติการสั่งซื้อ — รอรับคำสั่งซื้อหรือไฟล์ PDF ใหม่'}
                   </p>
                   <p className="text-xs text-[#CBD5E1] max-w-md mx-auto">
-                    ยอดขายและรายการคำสั่งซื้อทั้งหมดถูกรีเซ็ตเป็นศูนย์แล้ว ระบบพร้อมรับคำสั่งซื้อใหม่จากเว็บ{' '}
-                    <span className="text-[#00e5ff]">gg-six-sepia.vercel.app</span> ทันที
+                    ระบบพร้อมรับคำสั่งซื้อและไฟล์ PDF จากเว็บ{' '}
+                    <span className="text-[#00e5ff]">gg-six-sepia.vercel.app</span> อัตโนมัติ หรืออัปโหลด/ลากไฟล์ PDF มาวางที่นี่เพื่อแปลงข้อมูลลงประวัติการสั่งซื้อทันที
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    disabled={isImportingPdf}
+                    onClick={() => pdfInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#00e5ff] text-[#091522] text-xs font-bold hover:bg-[#67e8f9] cursor-pointer disabled:opacity-60"
+                  >
+                    <FileUp className="w-3.5 h-3.5" />
+                    <span>{isImportingPdf ? 'กำลังอ่านไฟล์ PDF...' : 'นำเข้าไฟล์ PDF'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setIsCreateModalOpen(true)}
@@ -783,6 +1057,19 @@ export default function App() {
                                 ค่าจัดส่ง +฿{order.shippingFeeTHB.toLocaleString()}
                               </div>
                             )}
+                            {order.slipUrl && isSafeSlipUrl(order.slipUrl) && (
+                              <div className="pt-1">
+                                <a
+                                  href={order.slipUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] text-[#00e5ff] hover:underline"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>ดูสลิปโอนเงิน</span>
+                                </a>
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-4 px-4 align-top">
@@ -812,7 +1099,7 @@ export default function App() {
                               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
                             >
                               <FileText className="w-3.5 h-3.5" />
-                              <span>สร้างใบเสร็จ</span>
+                              <span>ดู / พิมพ์ใบเสร็จ</span>
                             </button>
                           </td>
                         </tr>
@@ -880,9 +1167,9 @@ export default function App() {
                             className="flex items-start justify-between gap-2 pb-1 border-b border-[#f0b940]/10 last:border-b-0 last:pb-0"
                           >
                             <div className="min-w-0">
-                              <div className="text-white truncate">{item.name}</div>
+                              <div className="text-white break-words">{item.name}</div>
                               <div className="text-[11px] font-mono text-[#CBD5E1]/80">
-                                [{item.sku}] · ฿{item.unitPriceTHB.toLocaleString()}
+                                [{item.sku}] · {item.category} · ฿{item.unitPriceTHB.toLocaleString()}
                               </div>
                             </div>
                             <div className="text-right font-mono shrink-0">
@@ -895,15 +1182,38 @@ export default function App() {
                         ))}
                       </div>
 
-                      <div className="flex items-center justify-between pt-1">
-                        <div>
+                      <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
+                        <div className="space-y-0.5">
                           <div className="text-xs text-[#CBD5E1]">{order.paymentMethod}</div>
+                          {order.discountTHB > 0 && (
+                            <div className="text-[11px] font-mono text-[#00e5ff]">
+                              ส่วนลด -฿{order.discountTHB.toLocaleString()}
+                            </div>
+                          )}
+                          {order.shippingFeeTHB === 0 ? (
+                            <div className="text-[11px] text-[#00e5ff]/80">ค่าจัดส่ง ฟรี</div>
+                          ) : (
+                            <div className="text-[11px] font-mono text-[#CBD5E1]/80">
+                              ค่าจัดส่ง +฿{order.shippingFeeTHB.toLocaleString()}
+                            </div>
+                          )}
                           <div className="text-base font-mono tabular-nums font-bold text-[#f0b940]">
                             ฿{total.toLocaleString()}
                           </div>
+                          {order.slipUrl && isSafeSlipUrl(order.slipUrl) && (
+                            <a
+                              href={order.slipUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-[11px] text-[#00e5ff] hover:underline pt-0.5"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>ดูสลิปโอนเงิน</span>
+                            </a>
+                          )}
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {order.paymentStatus === 'pending' && (
                             <button
                               type="button"
@@ -916,10 +1226,10 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setSelectedOrderForReceipt(order)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer"
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                           >
                             <FileText className="w-3.5 h-3.5" />
-                            <span>สร้างใบเสร็จ</span>
+                            <span>ดู / พิมพ์ใบเสร็จ</span>
                           </button>
                         </div>
                       </div>

@@ -1,10 +1,21 @@
 import {useRef, useState} from 'react';
 import {toPng} from 'html-to-image';
 import {jsPDF} from 'jspdf';
-import {CheckCircle2, Download, FileText, Loader2, X} from 'lucide-react';
+import {CheckCircle2, Download, ExternalLink, FileText, Loader2, Printer, X} from 'lucide-react';
 import {STORE_IDENTITY} from '../data/orders';
 import type {AdminOrder} from '../types/orders';
 import {thaiBahtText} from '../utils/thaiBaht';
+
+function isSafeSlipUrl(url?: string): boolean {
+  if (!url) return false;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
 
 interface ReceiptModalProps {
   order: AdminOrder | null;
@@ -21,7 +32,10 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
   if (!order) return null;
 
   const subtotal = order.items.reduce((sum, item) => sum + item.quantity * item.unitPriceTHB, 0);
-  const grandTotal = Math.max(0, subtotal - order.discountTHB + order.shippingFeeTHB);
+  const grandTotal =
+    typeof order.totalAmount === 'number' && Number.isFinite(order.totalAmount)
+      ? Math.max(0, order.totalAmount)
+      : Math.max(0, subtotal - order.discountTHB + order.shippingFeeTHB);
   const preVatAmount = grandTotal / 1.07;
   const vatAmount = grandTotal - preVatAmount;
 
@@ -107,6 +121,27 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
               </button>
             )}
 
+            {order.slipUrl && isSafeSlipUrl(order.slipUrl) && (
+              <a
+                href={order.slipUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#091522] border border-[#f0b940]/45 text-[#f0b940] text-xs font-semibold hover:border-[#00e5ff] hover:text-[#00e5ff] transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>ดูสลิปโอนเงิน</span>
+              </a>
+            )}
+
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#091522] border border-[#00e5ff]/60 text-[#00e5ff] text-xs font-bold hover:bg-[#00e5ff]/15 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Printer className="w-4 h-4" />
+              <span>สั่งพิมพ์</span>
+            </button>
+
             <button
               type="button"
               onClick={handleDownloadPDF}
@@ -118,7 +153,7 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
               ) : (
                 <Download className="w-4 h-4" />
               )}
-              <span>{isExporting ? 'กำลังสร้างไฟล์ PDF...' : 'พิมพ์คำสั่งซื้อ / ดาวน์โหลด PDF'}</span>
+              <span>{isExporting ? 'กำลังสร้างไฟล์ PDF...' : 'บันทึกเป็น PDF'}</span>
             </button>
 
             <button

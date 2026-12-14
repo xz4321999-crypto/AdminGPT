@@ -28,6 +28,9 @@ export interface AdminOrder {
   shippingFeeTHB: number;
   notes?: string;
   source?: string;
+  slipUrl?: string;
+  totalAmount?: number;
+  createdAt?: string;
 }
 
 export interface StoreIdentity {
