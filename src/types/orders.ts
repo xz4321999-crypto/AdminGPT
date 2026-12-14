@@ -11,14 +11,16 @@ export interface OrderItem {
 export interface AdminOrder {
   id: string;
   receiptNumber: string;
+  trackingCode?: string;
+  orderStatusText?: string;
   orderDate: string;
   receiptDate: string;
   customerName: string;
   customerPhone: string;
   customerContact: string;
   shippingAddress: string;
-  shippingMethod: 'จัดส่งพัสดุ (Flash / Kerry)' | 'รับสินค้าที่หน้าร้าน (วิทยาลัยอาชีวศึกษาเอเซีย)';
-  paymentMethod: 'PromptPay QR' | 'โอนผ่านธนาคารกสิกรไทย' | 'โอนผ่านธนาคารไทยพาณิชย์' | 'ชำระเงินสดหน้าร้าน';
+  shippingMethod: string;
+  paymentMethod: string;
   paymentStatus: PaymentStatus;
   items: OrderItem[];
   discountTHB: number;

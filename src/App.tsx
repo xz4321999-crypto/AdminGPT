@@ -305,6 +305,7 @@ export default function App() {
       return (
         order.id.toLowerCase().includes(q) ||
         order.receiptNumber.toLowerCase().includes(q) ||
+        (order.trackingCode?.toLowerCase().includes(q) ?? false) ||
         order.customerName.toLowerCase().includes(q) ||
         order.customerPhone.toLowerCase().includes(q) ||
         order.customerContact.toLowerCase().includes(q) ||
@@ -700,13 +701,18 @@ export default function App() {
                           className="hover:bg-[#091522]/45 transition-colors"
                         >
                           <td className="py-4 px-5 align-top whitespace-nowrap space-y-1">
-                            <div className="font-mono font-bold text-white">{order.id}</div>
+                            <div className="font-mono font-bold text-white">#{order.id.replace(/^#/, '')}</div>
                             <div className="text-xs font-mono text-[#CBD5E1]">
                               {order.receiptNumber}
                             </div>
+                            {order.trackingCode && (
+                              <div className="text-[11px] font-mono text-[#00e5ff]">
+                                ติดตาม: {order.trackingCode}
+                              </div>
+                            )}
                             <div className="text-xs text-[#CBD5E1]">{order.orderDate}</div>
                             {order.source === 'gg-six-sepia.vercel.app' && (
-                              <div className="text-[11px] text-[#00e5ff] pt-0.5">
+                              <div className="text-[11px] text-[#00e5ff]/85 pt-0.5">
                                 จากเว็บ gg-six-sepia.vercel.app
                               </div>
                             )}
@@ -770,7 +776,9 @@ export default function App() {
                                 ส่วนลด -฿{order.discountTHB.toLocaleString()}
                               </div>
                             )}
-                            {order.shippingFeeTHB > 0 && (
+                            {order.shippingFeeTHB === 0 ? (
+                              <div className="text-[11px] text-[#00e5ff]/80">ค่าจัดส่ง ฟรี</div>
+                            ) : (
                               <div className="text-[11px] font-mono text-[#CBD5E1]/80">
                                 ค่าจัดส่ง +฿{order.shippingFeeTHB.toLocaleString()}
                               </div>
@@ -780,6 +788,11 @@ export default function App() {
                           <td className="py-4 px-4 align-top">
                             <div className="space-y-1.5">
                               {renderStatus(order.paymentStatus)}
+                              {order.orderStatusText && (
+                                <div className="text-[11px] text-[#CBD5E1]">
+                                  {order.orderStatusText}
+                                </div>
+                              )}
                               {order.paymentStatus === 'pending' && (
                                 <button
                                   type="button"
@@ -818,16 +831,27 @@ export default function App() {
                       <div className="flex items-start justify-between gap-3">
                         <div>
                           <div className="font-mono text-sm font-bold text-white">
-                            {order.id} · <span className="text-[#CBD5E1] font-normal">{order.receiptNumber}</span>
+                            #{order.id.replace(/^#/, '')} ·{' '}
+                            <span className="text-[#CBD5E1] font-normal">{order.receiptNumber}</span>
                           </div>
+                          {order.trackingCode && (
+                            <div className="text-[11px] font-mono text-[#00e5ff]">
+                              รหัสติดตาม: {order.trackingCode}
+                            </div>
+                          )}
                           <div className="text-xs text-[#CBD5E1]">{order.orderDate}</div>
                           {order.source === 'gg-six-sepia.vercel.app' && (
-                            <div className="text-[11px] text-[#00e5ff] mt-0.5">
+                            <div className="text-[11px] text-[#00e5ff]/85 mt-0.5">
                               จากเว็บ gg-six-sepia.vercel.app
                             </div>
                           )}
                         </div>
-                        {renderStatus(order.paymentStatus)}
+                        <div className="text-right space-y-1">
+                          {renderStatus(order.paymentStatus)}
+                          {order.orderStatusText && (
+                            <div className="text-[11px] text-[#CBD5E1]">{order.orderStatusText}</div>
+                          )}
+                        </div>
                       </div>
 
                       <div className="p-3 rounded-lg bg-[#091522]/70 border border-[#f0b940]/15 space-y-1 text-xs">

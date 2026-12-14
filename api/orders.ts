@@ -16,20 +16,16 @@ interface OrderItem {
 interface AdminOrder {
   id: string;
   receiptNumber: string;
+  trackingCode?: string;
+  orderStatusText?: string;
   orderDate: string;
   receiptDate: string;
   customerName: string;
   customerPhone: string;
   customerContact: string;
   shippingAddress: string;
-  shippingMethod:
-    | 'จัดส่งพัสดุ (Flash / Kerry)'
-    | 'รับสินค้าที่หน้าร้าน (วิทยาลัยอาชีวศึกษาเอเซีย)';
-  paymentMethod:
-    | 'PromptPay QR'
-    | 'โอนผ่านธนาคารกสิกรไทย'
-    | 'โอนผ่านธนาคารไทยพาณิชย์'
-    | 'ชำระเงินสดหน้าร้าน';
+  shippingMethod: string;
+  paymentMethod: string;
   paymentStatus: PaymentStatus;
   items: OrderItem[];
   discountTHB: number;
@@ -354,43 +350,54 @@ function toSafeNumber(val: unknown, min = 0, max = 10_000_000, fallback = 0): nu
 function normalizePaymentStatus(val: unknown): PaymentStatus {
   const s = typeof val === 'string' ? val.trim().toLowerCase() : '';
   if (
+    s.includes('ยกเลิก') ||
+    s === 'cancelled' ||
+    s === 'canceled' ||
+    s === 'failed' ||
+    s === 'rejected'
+  ) {
+    return 'cancelled';
+  }
+  if (
+    s.includes('จ่ายเงินแล้ว') ||
+    s.includes('ชำระเงินแล้ว') ||
+    s.includes('ชำระแล้ว') ||
+    s.includes('โอนแล้ว') ||
     s === 'paid' ||
     s === 'completed' ||
     s === 'success' ||
     s === 'verified' ||
     s === 'approved' ||
-    s === 'ชำระเงินแล้ว' ||
-    s === 'ชำระแล้ว' ||
-    s === 'โอนแล้ว' ||
     s === 'confirmed'
   ) {
     return 'paid';
   }
-  if (s === 'cancelled' || s === 'canceled' || s === 'failed' || s === 'rejected' || s === 'ยกเลิก') {
-    return 'cancelled';
-  }
   return 'pending';
 }
 
-function normalizeShippingMethod(val: unknown): AdminOrder['shippingMethod'] {
-  const s = typeof val === 'string' ? val.toLowerCase() : '';
+function normalizeShippingMethod(val: unknown): string {
+  const s = cleanText(val, 140);
+  if (!s) return 'จัดส่งพัสดุทั่วไทย';
+  const lower = s.toLowerCase();
   if (
-    s.includes('รับสินค้า') ||
-    s.includes('หน้าร้าน') ||
-    s.includes('pickup') ||
-    s.includes('school')
+    lower.includes('รับสินค้า') ||
+    lower.includes('หน้าร้าน') ||
+    lower.includes('pickup') ||
+    lower.includes('school')
   ) {
     return 'รับสินค้าที่หน้าร้าน (วิทยาลัยอาชีวศึกษาเอเซีย)';
   }
-  return 'จัดส่งพัสดุ (Flash / Kerry)';
+  return s;
 }
 
-function normalizePaymentMethod(val: unknown): AdminOrder['paymentMethod'] {
-  const s = typeof val === 'string' ? val.toLowerCase() : '';
-  if (s.includes('กสิกร') || s.includes('kbank')) return 'โอนผ่านธนาคารกสิกรไทย';
-  if (s.includes('ไทยพาณิชย์') || s.includes('scb')) return 'โอนผ่านธนาคารไทยพาณิชย์';
-  if (s.includes('สด') || s.includes('cash')) return 'ชำระเงินสดหน้าร้าน';
-  return 'PromptPay QR';
+function normalizePaymentMethod(val: unknown): string {
+  const s = cleanText(val, 100);
+  if (!s) return 'PromptPay QR Code';
+  const lower = s.toLowerCase();
+  if (lower.includes('กสิกร') || lower.includes('kbank')) return 'โอนผ่านธนาคารกสิกรไทย';
+  if (lower.includes('ไทยพาณิชย์') || lower.includes('scb')) return 'โอนผ่านธนาคารไทยพาณิชย์';
+  if (lower.includes('สด') || lower === 'cash') return 'ชำระเงินสดหน้าร้าน';
+  return s;
 }
 
 function formatFullName(
@@ -403,6 +410,7 @@ function formatFullName(
       raw.fullName ??
       raw.name ??
       raw.recipientName ??
+      raw.recipient ??
       raw.buyerName ??
       customerObj.fullName ??
       customerObj.name ??
@@ -442,12 +450,13 @@ function formatAddress(
   raw: Record<string, unknown>,
   customerObj: Record<string, unknown>,
   shippingObj: Record<string, unknown>,
-  shippingMethod: AdminOrder['shippingMethod'],
+  shippingMethod: string,
 ): string {
   const directCandidate =
     raw.shippingAddress ??
     raw.fullAddress ??
     raw.deliveryAddress ??
+    raw.recipientAddress ??
     raw.address ??
     shippingObj.fullAddress ??
     shippingObj.address ??
@@ -476,6 +485,21 @@ function formatAddress(
     return parts.join(' ').slice(0, 300);
   }
 
+  // Handle storefront strings like "จัดส่งพัสดุทั่วไทย (ที่อยู่...)" when address wasn't sent separately
+  const parenIdx = shippingMethod.indexOf('(');
+  if (parenIdx !== -1 && shippingMethod.endsWith(')')) {
+    const inside = shippingMethod.slice(parenIdx + 1, -1).trim();
+    if (
+      inside &&
+      !inside.toLowerCase().includes('flash') &&
+      !inside.toLowerCase().includes('kerry') &&
+      !inside.includes('ฟรี') &&
+      !inside.includes('วิทยาลัยอาชีวศึกษาเอเซีย')
+    ) {
+      return inside.slice(0, 300);
+    }
+  }
+
   return shippingMethod.includes('หน้าร้าน')
     ? 'วิทยาลัยอาชีวศึกษาเอเซีย (ร้านอยู่ภายในโรงเรียน)'
     : '-';
@@ -493,7 +517,7 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
       ? (raw.shipping as Record<string, unknown>)
       : {};
 
-  const customerName = formatFullName(raw, customerObj, shippingObj);
+  let customerName = formatFullName(raw, customerObj, shippingObj);
   if (!customerName) return null;
 
   const rawItems = Array.isArray(raw.items)
@@ -573,15 +597,19 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
 
   const now = new Date();
   const seq = Math.floor(1000 + Math.random() * 9000);
-  const id = cleanText(raw.id ?? raw.orderId ?? raw.orderNumber, 40, `ORD-2026-${seq}`);
+  const id = cleanText(raw.id ?? raw.orderId ?? raw.orderNumber, 40, `GP-${seq}`).replace(/^#/, '');
+  const trackingCode = cleanText(
+    raw.trackingCode ?? raw.trackingNumber ?? raw.trackingId ?? shippingObj.trackingCode,
+    40,
+  );
   const receiptNumber = cleanText(
     raw.receiptNumber,
     40,
-    `RCP-2026-${id.replace(/\D/g, '').slice(-3) || seq}`,
+    `RCP-2026-${id.replace(/\D/g, '').slice(-4) || seq}`,
   );
 
   const formattedOrderDate = cleanText(
-    raw.orderDate,
+    raw.paidAt ?? raw.paymentAt ?? raw.paymentDateTime ?? raw.orderDate ?? raw.createdAt,
     60,
     `${now.toLocaleDateString('th-TH', {
       day: '2-digit',
@@ -600,7 +628,7 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     }),
   );
 
-  const customerPhone = cleanText(
+  let customerPhone = cleanText(
     raw.customerPhone ??
       raw.phone ??
       raw.tel ??
@@ -614,6 +642,16 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     40,
     '-',
   );
+
+  // Extract phone if combined like "ฟหกฟหก (0101010101)"
+  const combinedMatch = customerName.match(/^(.+?)\s*\((\d[\d\s-]{6,15})\)$/);
+  if (combinedMatch) {
+    customerName = combinedMatch[1].trim();
+    if (customerPhone === '-') {
+      customerPhone = combinedMatch[2].trim();
+    }
+  }
+
   const customerContact = cleanText(
     raw.customerContact ??
       raw.contactLineOrEmail ??
@@ -627,7 +665,9 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     120,
     '-',
   );
-  const shippingMethod = normalizeShippingMethod(raw.shippingMethod ?? raw.deliveryMethod ?? shippingObj.method);
+  const shippingMethod = normalizeShippingMethod(
+    raw.shippingMethod ?? raw.deliveryMethod ?? shippingObj.method,
+  );
   const shippingAddress = formatAddress(raw, customerObj, shippingObj, shippingMethod);
 
   const subtotal = items.reduce((s, i) => s + i.quantity * i.unitPriceTHB, 0);
@@ -638,6 +678,13 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     raw.shippingFeeTHB !== undefined || raw.shippingFee !== undefined
       ? toSafeNumber(raw.shippingFeeTHB ?? raw.shippingFee, 0, 10000, defaultShipping)
       : defaultShipping;
+
+  const rawStatusSource = raw.paymentStatus ?? raw.orderStatus ?? raw.status ?? raw.statusText;
+  const paymentStatus = normalizePaymentStatus(rawStatusSource);
+  const orderStatusText = cleanText(
+    raw.orderStatusText ?? raw.statusText ?? raw.statusLabel ?? (typeof raw.status === 'string' ? raw.status : ''),
+    100,
+  );
 
   const source = cleanText(
     raw.source,
@@ -650,6 +697,8 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
   return {
     id,
     receiptNumber,
+    ...(trackingCode ? {trackingCode} : {}),
+    ...(orderStatusText ? {orderStatusText} : {}),
     orderDate: formattedOrderDate,
     receiptDate: formattedReceiptDate,
     customerName,
@@ -658,7 +707,7 @@ function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrde
     shippingAddress,
     shippingMethod,
     paymentMethod: normalizePaymentMethod(raw.paymentMethod),
-    paymentStatus: normalizePaymentStatus(raw.paymentStatus ?? raw.status),
+    paymentStatus,
     items,
     discountTHB,
     discountLabel: cleanText(raw.discountLabel, 100) || undefined,

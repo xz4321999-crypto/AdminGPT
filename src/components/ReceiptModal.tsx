@@ -211,6 +211,12 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
                         อ้างอิงคำสั่งซื้อ:{' '}
                         <span className="font-mono font-semibold text-[#091522]">{order.id}</span>
                       </div>
+                      {order.trackingCode && (
+                        <div>
+                          รหัสติดตามสถานะ:{' '}
+                          <span className="font-mono font-semibold text-[#091522]">{order.trackingCode}</span>
+                        </div>
+                      )}
                       <div>วันที่ออกใบเสร็จ: {order.receiptDate}</div>
                       <div>
                         สถานะ:{' '}
