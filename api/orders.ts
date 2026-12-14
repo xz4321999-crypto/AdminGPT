@@ -3,6 +3,7 @@ import {
   applyCorsHeaders,
   extractBase64PdfFromObject,
   extractConnectionKey,
+  extractPdfUrlFromObject,
   getHeader,
   isAuthConfigured,
   isSameHostOrigin,
@@ -94,8 +95,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const bodyRecord =
       body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
 
-    // Auto-detect JSON payload carrying a PDF file (e.g. pdfBase64 / fileBase64 / pdfData / pdf)
-    if (extractBase64PdfFromObject(bodyRecord)) {
+    // Auto-detect JSON payload carrying a PDF file (base64 or allowlisted pdfUrl)
+    if (extractBase64PdfFromObject(bodyRecord) || extractPdfUrlFromObject(bodyRecord)) {
       await handlePdfImportRequest(req, res, body);
       return;
     }

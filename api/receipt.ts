@@ -99,6 +99,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         payment_method: order.paymentMethod,
         payment_status: order.paymentStatus,
         slip_url: order.slipUrl ?? null,
+        has_pdf: Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl),
+        pdf_url: order.pdfUrl ?? null,
         items: order.items,
         subtotal,
         discount_thb: order.discountTHB,

@@ -51,7 +51,12 @@ function saveOrderHistory(list: AdminOrder[]): void {
   try {
     window.localStorage.setItem(ORDER_HISTORY_STORAGE_KEY, JSON.stringify(list));
   } catch {
-    // Ignore storage quota errors
+    try {
+      const compact = list.map(({pdfDataUrl: _drop, ...rest}) => rest);
+      window.localStorage.setItem(ORDER_HISTORY_STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 }
 
@@ -64,7 +69,16 @@ function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): Admi
   }
   for (const order of incoming) {
     if (order && typeof order.id === 'string') {
-      byId.set(order.id, order);
+      const prev = byId.get(order.id);
+      byId.set(order.id, {
+        ...order,
+        hasPdf: Boolean(
+          order.hasPdf || prev?.hasPdf || order.pdfUrl || prev?.pdfUrl || prev?.pdfDataUrl,
+        ),
+        pdfUrl: order.pdfUrl || prev?.pdfUrl,
+        pdfFileName: order.pdfFileName || prev?.pdfFileName,
+        pdfDataUrl: order.pdfDataUrl || prev?.pdfDataUrl,
+      });
     }
   }
   const seen = new Set<string>();
@@ -205,6 +219,7 @@ export default function App() {
   const ingestPdfOrder = useCallback(
     async (options: {
       pdfBase64?: string;
+      pdfUrl?: string;
       file?: Blob;
       buffer?: ArrayBuffer;
       fileName?: string;
@@ -214,13 +229,14 @@ export default function App() {
       setIsImportingPdf(true);
       try {
         let base64 = options.pdfBase64?.trim() || '';
+        const pdfUrl = options.pdfUrl?.trim() || '';
         if (!base64 && options.file) {
           base64 = await blobToBase64(options.file);
         } else if (!base64 && options.buffer) {
           base64 = arrayBufferToBase64(options.buffer);
         }
 
-        if (!base64) {
+        if (!base64 && !pdfUrl) {
           setIncomingBanner({
             message: 'ไม่พบข้อมูลไฟล์ PDF ที่ต้องการนำเข้า',
             tone: 'error',
@@ -237,7 +253,8 @@ export default function App() {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            pdfBase64: base64,
+            ...(base64 ? {pdfBase64: base64} : {}),
+            ...(pdfUrl ? {pdfUrl} : {}),
             fileName: options.fileName || 'order.pdf',
             ...(options.source ? {source: options.source} : {}),
           }),
@@ -259,7 +276,7 @@ export default function App() {
         const saved = data.order;
         setOrders((prev) => [saved, ...prev.filter((o) => o.id !== saved.id)]);
         setIncomingBanner({
-          message: `แปลงข้อมูลจากไฟล์ PDF สำเร็จ: #${saved.id} · ${saved.customerName} (${saved.items.length} รายการ)`,
+          message: `แปลงข้อมูลจากไฟล์ PDF สำเร็จ: #${saved.id} · ${saved.customerName} (${saved.items.length} รายการ) และเก็บไฟล์ PDF ไว้ที่ปุ่ม "ดู / พิมพ์ใบเสร็จ" แล้ว`,
           tone: 'info',
         });
       } catch {
@@ -423,31 +440,60 @@ export default function App() {
       }
       if (!event.data || typeof event.data !== 'object') return;
       const msg = event.data as Record<string, unknown>;
+      const nestedRecord =
+        typeof msg.order === 'object' && msg.order !== null
+          ? (msg.order as Record<string, unknown>)
+          : typeof msg.data === 'object' && msg.data !== null
+            ? (msg.data as Record<string, unknown>)
+            : null;
       const msgKey =
         typeof msg.connectionKey === 'string'
           ? msg.connectionKey
           : typeof msg.secret === 'string'
             ? msg.secret
-            : undefined;
+            : typeof nestedRecord?.connectionKey === 'string'
+              ? (nestedRecord.connectionKey as string)
+              : undefined;
+
+      const pickStr = (obj: Record<string, unknown> | null, keys: string[]): string | undefined => {
+        if (!obj) return undefined;
+        for (const k of keys) {
+          const v = obj[k];
+          if (typeof v === 'string' && v.trim()) return v.trim();
+        }
+        return undefined;
+      };
 
       const pdfStr =
-        (typeof msg.pdfBase64 === 'string' && msg.pdfBase64) ||
-        (typeof msg.fileBase64 === 'string' && msg.fileBase64) ||
-        (typeof msg.pdfData === 'string' && msg.pdfData) ||
-        (typeof msg.pdf === 'string' && msg.pdf) ||
-        undefined;
-
-      if (
-        msg.type === 'GEARPRO_ORDER_PDF' ||
-        pdfStr ||
-        msg.file instanceof Blob ||
+        pickStr(msg, ['pdfBase64', 'fileBase64', 'pdfData', 'pdf']) ||
+        pickStr(nestedRecord, ['pdfBase64', 'fileBase64', 'pdfData', 'pdf']);
+      const pdfUrlStr =
+        pickStr(msg, ['pdfUrl', 'pdf_url', 'fileUrl', 'file_url']) ||
+        pickStr(nestedRecord, ['pdfUrl', 'pdf_url', 'fileUrl', 'file_url']);
+      const pdfBlob =
+        msg.file instanceof Blob
+          ? msg.file
+          : nestedRecord?.file instanceof Blob
+            ? (nestedRecord.file as Blob)
+            : undefined;
+      const pdfBuffer =
         msg.pdfBytes instanceof ArrayBuffer
-      ) {
+          ? msg.pdfBytes
+          : nestedRecord?.pdfBytes instanceof ArrayBuffer
+            ? (nestedRecord.pdfBytes as ArrayBuffer)
+            : undefined;
+      const pdfFileName =
+        pickStr(msg, ['fileName', 'filename', 'pdfFileName']) ||
+        pickStr(nestedRecord, ['fileName', 'filename', 'pdfFileName']) ||
+        'storefront-order.pdf';
+
+      if (msg.type === 'GEARPRO_ORDER_PDF' || pdfStr || pdfUrlStr || pdfBlob || pdfBuffer) {
         void ingestPdfOrder({
           pdfBase64: pdfStr,
-          file: msg.file instanceof Blob ? msg.file : undefined,
-          buffer: msg.pdfBytes instanceof ArrayBuffer ? msg.pdfBytes : undefined,
-          fileName: typeof msg.fileName === 'string' ? msg.fileName : 'storefront-order.pdf',
+          pdfUrl: pdfUrlStr,
+          file: pdfBlob,
+          buffer: pdfBuffer,
+          fileName: pdfFileName,
           connectionKey: msgKey,
           source: 'gg-six-sepia.vercel.app',
         });
@@ -969,6 +1015,7 @@ export default function App() {
                   <tbody className="divide-y divide-[#f0b940]/15 text-sm">
                     {filteredOrders.map((order) => {
                       const total = calcOrderTotal(order);
+                      const orderHasPdf = Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
                       return (
                         <tr
                           key={order.id}
@@ -988,6 +1035,11 @@ export default function App() {
                             {order.source === 'gg-six-sepia.vercel.app' && (
                               <div className="text-[11px] text-[#00e5ff]/85 pt-0.5">
                                 จากเว็บ gg-six-sepia.vercel.app
+                              </div>
+                            )}
+                            {orderHasPdf && (
+                              <div className="text-[11px] font-mono text-[#00e5ff]">
+                                แนบไฟล์ PDF ต้นฉบับแล้ว
                               </div>
                             )}
                           </td>
@@ -1099,7 +1151,7 @@ export default function App() {
                               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
                             >
                               <FileText className="w-3.5 h-3.5" />
-                              <span>ดู / พิมพ์ใบเสร็จ</span>
+                              <span>{orderHasPdf ? 'ดู / พิมพ์ใบเสร็จ (PDF)' : 'ดู / พิมพ์ใบเสร็จ'}</span>
                             </button>
                           </td>
                         </tr>
@@ -1113,6 +1165,7 @@ export default function App() {
               <div className="lg:hidden divide-y divide-[#f0b940]/20">
                 {filteredOrders.map((order) => {
                   const total = calcOrderTotal(order);
+                  const orderHasPdf = Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
                   return (
                     <div key={order.id} className="p-4 sm:p-5 space-y-3">
                       <div className="flex items-start justify-between gap-3">
@@ -1130,6 +1183,11 @@ export default function App() {
                           {order.source === 'gg-six-sepia.vercel.app' && (
                             <div className="text-[11px] text-[#00e5ff]/85 mt-0.5">
                               จากเว็บ gg-six-sepia.vercel.app
+                            </div>
+                          )}
+                          {orderHasPdf && (
+                            <div className="text-[11px] font-mono text-[#00e5ff] mt-0.5">
+                              แนบไฟล์ PDF ต้นฉบับแล้ว
                             </div>
                           )}
                         </div>
@@ -1229,7 +1287,7 @@ export default function App() {
                             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                           >
                             <FileText className="w-3.5 h-3.5" />
-                            <span>ดู / พิมพ์ใบเสร็จ</span>
+                            <span>{orderHasPdf ? 'ดู / พิมพ์ใบเสร็จ (PDF)' : 'ดู / พิมพ์ใบเสร็จ'}</span>
                           </button>
                         </div>
                       </div>

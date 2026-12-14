@@ -29,6 +29,10 @@ export interface AdminOrder {
   notes?: string;
   source?: string;
   slipUrl?: string;
+  pdfUrl?: string;
+  pdfFileName?: string;
+  pdfDataUrl?: string;
+  hasPdf?: boolean;
   totalAmount?: number;
   createdAt?: string;
 }

@@ -166,7 +166,7 @@ export async function extractOrderFromPdf(
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 25000,
+      timeout: 22000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -176,13 +176,20 @@ export async function extractOrderFromPdf(
   const base64Pdf = pdfBuffer.toString('base64');
   const safeFileName = cleanText(fileName, 120, 'order.pdf');
 
+  const modelCandidates: Array<{model: string; thinkingLevel: ThinkingLevel}> = [
+    {model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW},
+    {model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.LOW},
+    {model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL},
+  ];
+
   let rawJsonText = '';
   let lastError: unknown;
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < modelCandidates.length; attempt++) {
+    const candidate = modelCandidates[attempt];
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: candidate.model,
         contents: {
           parts: [
             {
@@ -198,7 +205,7 @@ export async function extractOrderFromPdf(
         },
         config: {
           systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
-          thinkingConfig: {thinkingLevel: ThinkingLevel.LOW},
+          thinkingConfig: {thinkingLevel: candidate.thinkingLevel},
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -304,15 +311,19 @@ export async function extractOrderFromPdf(
       const status = getHttpStatusFromError(err);
       const errMsg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
       const isRetryable =
+        status === 404 ||
         status === 429 ||
         status === 500 ||
         status === 502 ||
         status === 503 ||
         status === 504 ||
         errMsg.includes('deadline_exceeded') ||
-        errMsg.includes('timeout');
-      if (isRetryable && attempt < 2) {
-        await sleep(500 * Math.pow(2, attempt));
+        errMsg.includes('unavailable') ||
+        errMsg.includes('timeout') ||
+        errMsg.includes('abort') ||
+        errMsg.includes('econnreset');
+      if (isRetryable && attempt < modelCandidates.length - 1) {
+        await sleep(300 * Math.pow(2, attempt));
         continue;
       }
       throw mapGeminiError(err);

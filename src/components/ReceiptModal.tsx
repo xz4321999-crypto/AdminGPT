@@ -1,7 +1,15 @@
-import {useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {toPng} from 'html-to-image';
 import {jsPDF} from 'jspdf';
-import {CheckCircle2, Download, ExternalLink, FileText, Loader2, Printer, X} from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FileText,
+  Loader2,
+  Printer,
+  X,
+} from 'lucide-react';
 import {STORE_IDENTITY} from '../data/orders';
 import type {AdminOrder} from '../types/orders';
 import {thaiBahtText} from '../utils/thaiBaht';
@@ -17,6 +25,21 @@ function isSafeSlipUrl(url?: string): boolean {
   }
 }
 
+function dataUrlToPdfBlob(dataUrl: string): Blob | null {
+  const match = dataUrl.match(/^data:application\/pdf(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  try {
+    const binary = atob(match[1].replace(/\s+/g, ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], {type: 'application/pdf'});
+  } catch {
+    return null;
+  }
+}
+
 interface ReceiptModalProps {
   order: AdminOrder | null;
   onClose: () => void;
@@ -25,9 +48,92 @@ interface ReceiptModalProps {
 
 export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) {
   const receiptRef = useRef<HTMLDivElement | null>(null);
+  const pdfIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [includeVatBreakdown, setIncludeVatBreakdown] = useState(true);
   const [exportMessage, setExportMessage] = useState<string | null>(null);
+
+  const hasStoredPdf = Boolean(order && (order.hasPdf || order.pdfUrl || order.pdfDataUrl));
+  const [activeTab, setActiveTab] = useState<'pdf' | 'receipt'>('receipt');
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+  const [isLoadingPdf, setIsLoadingPdf] = useState(false);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setExportMessage(null);
+    if (!order) {
+      setActiveTab('receipt');
+      return;
+    }
+    setActiveTab(hasStoredPdf ? 'pdf' : 'receipt');
+  }, [order?.id, hasStoredPdf]);
+
+  useEffect(() => {
+    if (!order || !hasStoredPdf) {
+      setPdfBlobUrl(null);
+      setIsLoadingPdf(false);
+      setPdfLoadError(null);
+      return;
+    }
+
+    let cancelled = false;
+    let objectUrl: string | null = null;
+
+    const loadPdf = async () => {
+      setIsLoadingPdf(true);
+      setPdfLoadError(null);
+      try {
+        if (order.pdfDataUrl) {
+          const localBlob = dataUrlToPdfBlob(order.pdfDataUrl);
+          if (localBlob && localBlob.size > 0) {
+            objectUrl = URL.createObjectURL(localBlob);
+            if (!cancelled) {
+              setPdfBlobUrl(objectUrl);
+              setIsLoadingPdf(false);
+            }
+            return;
+          }
+        }
+
+        const targetUrl =
+          order.pdfUrl || `/api/orders/pdf?order_code=${encodeURIComponent(order.id)}`;
+        const res = await fetch(targetUrl);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const fetchedBlob = await res.blob();
+        if (!fetchedBlob || fetchedBlob.size === 0) {
+          throw new Error('EMPTY_PDF');
+        }
+        const typedBlob =
+          fetchedBlob.type === 'application/pdf'
+            ? fetchedBlob
+            : new Blob([fetchedBlob], {type: 'application/pdf'});
+        objectUrl = URL.createObjectURL(typedBlob);
+        if (!cancelled) {
+          setPdfBlobUrl(objectUrl);
+        }
+      } catch {
+        if (!cancelled) {
+          setPdfBlobUrl(null);
+          setPdfLoadError('ไม่สามารถโหลดไฟล์ PDF ที่แนบมาได้ สามารถสลับดูใบเสร็จของร้านขนาด A4 แทนได้');
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingPdf(false);
+        }
+      }
+    };
+
+    void loadPdf();
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [order?.id, order?.hasPdf, order?.pdfUrl, order?.pdfDataUrl, hasStoredPdf]);
 
   if (!order) return null;
 
@@ -41,6 +147,23 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
 
   const formatMoney = (val: number) =>
     val.toLocaleString('th-TH', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+
+  const handlePrintStoredPdf = () => {
+    setExportMessage(null);
+    const iframeWin = pdfIframeRef.current?.contentWindow;
+    if (iframeWin) {
+      try {
+        iframeWin.focus();
+        iframeWin.print();
+        return;
+      } catch {
+        // Fallback below if browser blocks iframe print
+      }
+    }
+    setExportMessage(
+      'หากเบราว์เซอร์ไม่เปิดหน้าต่างสั่งพิมพ์อัตโนมัติ กรุณากดปุ่ม "ดาวน์โหลด PDF" เพื่อสั่งพิมพ์ไฟล์',
+    );
+  };
 
   const handleDownloadPDF = async () => {
     const node = receiptRef.current;
@@ -82,6 +205,8 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
     }
   };
 
+  const pdfDownloadName = order.pdfFileName || `${order.id}.pdf`;
+
   return (
     <div className="print-modal-wrapper fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-start justify-center p-2 sm:p-6 overflow-y-auto">
       <div className="print-modal-shell w-full max-w-[920px] rounded-xl bg-[#091522] border border-[#f0b940]/60 shadow-2xl overflow-hidden my-auto">
@@ -91,7 +216,9 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
             <FileText className="w-5 h-5 text-[#f0b940] shrink-0" />
             <div>
               <h2 className="text-sm sm:text-base font-bold text-white">
-                ตัวอย่างใบเสร็จรับเงินขนาด A4 · {order.receiptNumber}
+                {activeTab === 'pdf' && hasStoredPdf
+                  ? `ไฟล์ PDF ที่แนบมากับคำสั่งซื้อ · ${order.id}`
+                  : `ตัวอย่างใบเสร็จรับเงินขนาด A4 · ${order.receiptNumber}`}
               </h2>
               <p className="text-xs text-[#CBD5E1]">
                 คำสั่งซื้อ {order.id} · {order.customerName}
@@ -100,15 +227,44 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#091522] border border-[#f0b940]/30 text-xs text-[#CBD5E1] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeVatBreakdown}
-                onChange={(e) => setIncludeVatBreakdown(e.target.checked)}
-                className="accent-[#f0b940]"
-              />
-              <span>แสดง VAT 7%</span>
-            </label>
+            {hasStoredPdf && (
+              <div className="inline-flex items-center p-1 rounded-md bg-[#091522] border border-[#f0b940]/30 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('pdf')}
+                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    activeTab === 'pdf'
+                      ? 'bg-[#00e5ff] text-[#091522] font-bold'
+                      : 'text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  ไฟล์ PDF จากหน้าร้าน
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('receipt')}
+                  className={`px-2.5 py-1 rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    activeTab === 'receipt'
+                      ? 'bg-[#f0b940] text-[#091522] font-bold'
+                      : 'text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  ใบเสร็จร้าน (A4)
+                </button>
+              </div>
+            )}
+
+            {activeTab === 'receipt' && (
+              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#091522] border border-[#f0b940]/30 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeVatBreakdown}
+                  onChange={(e) => setIncludeVatBreakdown(e.target.checked)}
+                  className="accent-[#f0b940]"
+                />
+                <span>แสดง VAT 7%</span>
+              </label>
+            )}
 
             {order.paymentStatus === 'pending' && onMarkAsPaid && (
               <button
@@ -133,28 +289,54 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
               </a>
             )}
 
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#091522] border border-[#00e5ff]/60 text-[#00e5ff] text-xs font-bold hover:bg-[#00e5ff]/15 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Printer className="w-4 h-4" />
-              <span>สั่งพิมพ์</span>
-            </button>
+            {activeTab === 'pdf' && hasStoredPdf ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePrintStoredPdf}
+                  disabled={isLoadingPdf || !pdfBlobUrl}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#00e5ff] text-[#091522] text-xs font-bold hover:bg-[#67e8f9] transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>สั่งพิมพ์ PDF</span>
+                </button>
+                {pdfBlobUrl && (
+                  <a
+                    href={pdfBlobUrl}
+                    download={pdfDownloadName}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>ดาวน์โหลด PDF</span>
+                  </a>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#091522] border border-[#00e5ff]/60 text-[#00e5ff] text-xs font-bold hover:bg-[#00e5ff]/15 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>สั่งพิมพ์</span>
+                </button>
 
-            <button
-              type="button"
-              onClick={handleDownloadPDF}
-              disabled={isExporting}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-            >
-              {isExporting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Download className="w-4 h-4" />
-              )}
-              <span>{isExporting ? 'กำลังสร้างไฟล์ PDF...' : 'บันทึกเป็น PDF'}</span>
-            </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadPDF}
+                  disabled={isExporting}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  {isExporting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>{isExporting ? 'กำลังสร้างไฟล์ PDF...' : 'บันทึกเป็น PDF'}</span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -173,14 +355,54 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
             <button
               type="button"
               onClick={() => setExportMessage(null)}
-              className="text-[#CBD5E1] hover:text-white"
+              className="text-[#CBD5E1] hover:text-white cursor-pointer"
             >
               ปิด
             </button>
           </div>
         )}
 
-        {/* Scrollable A4 Paper Preview Area */}
+        {/* Preview Area: Stored PDF Viewer OR A4 Receipt Sheet */}
+        {activeTab === 'pdf' && hasStoredPdf ? (
+          <div className="no-print p-4 sm:p-6 bg-[#060f19] flex flex-col items-center gap-3">
+            {isLoadingPdf ? (
+              <div className="w-full max-w-[900px] h-[60vh] flex flex-col items-center justify-center gap-3 rounded-lg bg-[#091522] border border-[#f0b940]/30 text-sm text-[#CBD5E1]">
+                <Loader2 className="w-7 h-7 text-[#00e5ff] animate-spin" />
+                <span>กำลังโหลดไฟล์ PDF ({pdfDownloadName})...</span>
+              </div>
+            ) : pdfLoadError || !pdfBlobUrl ? (
+              <div className="w-full max-w-[900px] p-8 rounded-lg bg-[#091522] border border-[#f0b940]/40 text-center space-y-3">
+                <p className="text-sm text-[#f5d0fe]">
+                  {pdfLoadError || 'ไม่พบไฟล์ PDF ที่บันทึกไว้สำหรับคำสั่งซื้อนี้'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('receipt')}
+                  className="px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] cursor-pointer"
+                >
+                  เปิดดูใบเสร็จรับเงินของร้าน (A4)
+                </button>
+              </div>
+            ) : (
+              <div className="w-full max-w-[900px] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#CBD5E1] px-1">
+                  <span>
+                    ไฟล์ต้นฉบับ: <span className="font-mono text-[#00e5ff]">{pdfDownloadName}</span>
+                  </span>
+                  <span className="text-[11px] text-[#94a3b8]">
+                    กด &ldquo;สั่งพิมพ์ PDF&rdquo; ด้านบนเพื่อพิมพ์ไฟล์นี้ หรือกด &ldquo;ดาวน์โหลด PDF&rdquo;
+                  </span>
+                </div>
+                <iframe
+                  ref={pdfIframeRef}
+                  src={pdfBlobUrl}
+                  title={`PDF ใบสั่งซื้อ ${order.id}`}
+                  className="w-full h-[74vh] min-h-[520px] bg-white rounded-lg border border-[#cbd5e1]"
+                />
+              </div>
+            )}
+          </div>
+        ) : (
         <div className="p-4 sm:p-6 bg-[#060f19] overflow-x-auto flex justify-center print-modal-wrapper">
           <div
             id="a4-receipt-sheet"
@@ -441,6 +663,7 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
             </div>
           </div>
         </div>
+        )}
       </div>
     </div>
   );

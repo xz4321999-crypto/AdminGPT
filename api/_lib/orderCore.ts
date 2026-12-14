@@ -35,6 +35,10 @@ export interface AdminOrder {
   notes?: string;
   source?: string;
   slipUrl?: string;
+  pdfUrl?: string;
+  pdfFileName?: string;
+  pdfDataUrl?: string;
+  hasPdf?: boolean;
   totalAmount?: number;
   createdAt?: string;
 }
@@ -73,7 +77,38 @@ export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const ORDERS_STORE_SYMBOL = Symbol.for('gearpro.orders');
 const BRIDGE_AUTH_SYMBOL = Symbol.for('gearpro.bridgeAuth');
 const SUPABASE_CLIENT_SYMBOL = Symbol.for('gearpro.supabaseClient');
+const PDF_STORE_SYMBOL = Symbol.for('gearpro.orderPdfs');
 const KV_ORDERS_KEY = 'gearpro:orders:v1';
+const SUPABASE_PDF_BUCKET = 'order-pdfs';
+
+interface StoredPdfEntry {
+  buffer: Buffer;
+  fileName: string;
+}
+
+function getGlobalPdfMap(): Map<string, StoredPdfEntry> {
+  const rec = globalThis as Record<symbol, Map<string, StoredPdfEntry> | undefined>;
+  if (!rec[PDF_STORE_SYMBOL]) {
+    rec[PDF_STORE_SYMBOL] = new Map<string, StoredPdfEntry>();
+  }
+  return rec[PDF_STORE_SYMBOL]!;
+}
+
+function resolvePdfDirPath(): string {
+  if (process.env.VERCEL) {
+    return path.resolve('/tmp', 'gearpro-pdfs');
+  }
+  return path.resolve(process.cwd(), 'storage', 'pdfs');
+}
+
+export function safePdfStorageKey(orderCode: string): string {
+  const clean = orderCode.replace(/^#/, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  return clean || 'order';
+}
+
+export function buildOrderPdfApiUrl(orderCode: string): string {
+  return `/api/orders/pdf?order_code=${encodeURIComponent(orderCode.replace(/^#/, ''))}`;
+}
 
 export function isSupabaseConfigured(): boolean {
   const url = (process.env.SUPABASE_URL || '').trim();
@@ -516,58 +551,109 @@ function toSupabaseOrderRow(order: AdminOrder): Record<string, unknown> {
   };
 }
 
+function isSupabaseNetworkError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('fetch failed') ||
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('etimedout') ||
+    lower.includes('network')
+  );
+}
+
 export async function readOrders(): Promise<AdminOrder[]> {
   const localOrders = readLocalOrders();
   const supabase = getSupabaseAdminClient();
 
   if (supabase) {
-    const {data, error} = await supabase
-      .from('orders')
-      .select('*')
-      .order('created_at', {ascending: false});
+    try {
+      const {data, error} = await supabase
+        .from('orders')
+        .select('*')
+        .order('created_at', {ascending: false});
 
-    if (error) {
-      throw new Error(`Supabase readOrders error: ${error.message}`);
+      if (error) {
+        if (!isSupabaseNetworkError(error.message)) {
+          throw new Error(`Supabase readOrders error: ${error.message}`);
+        }
+        console.warn('[orders] Supabase unreachable, falling back to local store:', error.message);
+      } else {
+        const mapped = (Array.isArray(data) ? data : [])
+          .map((row) => mapSupabaseRowToAdminOrder(row as Record<string, unknown>))
+          .filter((o): o is AdminOrder => o !== null);
+
+        const storedPdfKeys = await listStoredPdfKeys();
+
+        // Preserve extra local-only metadata (like trackingCode, receiptNumber, pdfDataUrl) when matching same order_code
+        const localById = new Map(localOrders.map((o) => [o.id, o]));
+        const enriched = mapped.map((sbOrder) => {
+          const localMatch = localById.get(sbOrder.id);
+          const hasStoredPdf =
+            storedPdfKeys.has(safePdfStorageKey(sbOrder.id)) ||
+            Boolean(localMatch?.hasPdf || localMatch?.pdfUrl || localMatch?.pdfDataUrl);
+          return {
+            ...(localMatch || {}),
+            ...sbOrder,
+            trackingCode: sbOrder.trackingCode || localMatch?.trackingCode,
+            orderStatusText: sbOrder.orderStatusText || localMatch?.orderStatusText,
+            customerContact:
+              sbOrder.customerContact !== '-'
+                ? sbOrder.customerContact
+                : localMatch?.customerContact || '-',
+            notes: localMatch?.notes || sbOrder.notes,
+            ...(hasStoredPdf
+              ? {
+                  hasPdf: true,
+                  pdfUrl: buildOrderPdfApiUrl(sbOrder.id),
+                  pdfFileName: localMatch?.pdfFileName || `${sbOrder.id}.pdf`,
+                  ...(localMatch?.pdfDataUrl ? {pdfDataUrl: localMatch.pdfDataUrl} : {}),
+                }
+              : {}),
+          };
+        });
+
+        const merged = mergeOrderLists(enriched, localOrders);
+        writeLocalOrders(merged);
+        return merged;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSupabaseNetworkError(msg)) {
+        throw err;
+      }
+      console.warn('[orders] Supabase network error in readOrders, using local store');
     }
+  }
 
-    const mapped = (Array.isArray(data) ? data : [])
-      .map((row) => mapSupabaseRowToAdminOrder(row as Record<string, unknown>))
-      .filter((o): o is AdminOrder => o !== null);
-
-    // Preserve extra local-only metadata (like trackingCode or receiptNumber) when matching same order_code
-    const localById = new Map(localOrders.map((o) => [o.id, o]));
-    const enriched = mapped.map((sbOrder) => {
-      const localMatch = localById.get(sbOrder.id);
-      if (!localMatch) return sbOrder;
+  const storedPdfKeys = await listStoredPdfKeys();
+  const hydrateLocalPdf = (orders: AdminOrder[]): AdminOrder[] =>
+    orders.map((order) => {
+      const hasStoredPdf =
+        storedPdfKeys.has(safePdfStorageKey(order.id)) ||
+        Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
+      if (!hasStoredPdf) return order;
       return {
-        ...localMatch,
-        ...sbOrder,
-        trackingCode: sbOrder.trackingCode || localMatch.trackingCode,
-        orderStatusText: sbOrder.orderStatusText || localMatch.orderStatusText,
-        customerContact:
-          sbOrder.customerContact !== '-' ? sbOrder.customerContact : localMatch.customerContact,
-        notes: localMatch.notes || sbOrder.notes,
+        ...order,
+        hasPdf: true,
+        pdfUrl: order.pdfUrl || buildOrderPdfApiUrl(order.id),
+        pdfFileName: order.pdfFileName || `${order.id}.pdf`,
       };
     });
 
-    const merged = mergeOrderLists(enriched, localOrders);
-    writeLocalOrders(merged);
-    return merged;
-  }
-
   const kv = getKvConfig();
-  if (!kv) return localOrders;
+  if (!kv) return hydrateLocalPdf(localOrders);
 
   try {
     const res = await fetch(`${kv.url}/get/${encodeURIComponent(KV_ORDERS_KEY)}`, {
       headers: {Authorization: `Bearer ${kv.token}`},
     });
-    if (!res.ok) return localOrders;
+    if (!res.ok) return hydrateLocalPdf(localOrders);
     const data = (await res.json()) as {result?: unknown};
     if (typeof data.result === 'string' && data.result.trim()) {
       const parsed = JSON.parse(data.result);
       if (Array.isArray(parsed)) {
-        const merged = mergeOrderLists(parsed as AdminOrder[], localOrders);
+        const merged = hydrateLocalPdf(mergeOrderLists(parsed as AdminOrder[], localOrders));
         writeLocalOrders(merged);
         return merged;
       }
@@ -575,7 +661,7 @@ export async function readOrders(): Promise<AdminOrder[]> {
   } catch {
     // Fallback to local/memory orders
   }
-  return localOrders;
+  return hydrateLocalPdf(localOrders);
 }
 
 export async function writeOrders(orders: AdminOrder[]): Promise<void> {
@@ -602,46 +688,57 @@ export async function saveOrderToHistory(order: AdminOrder): Promise<AdminOrder[
   let persistedOrder = order;
 
   if (supabase) {
-    const rowPayload = toSupabaseOrderRow(order);
-    const {data: existingRow, error: lookupError} = await supabase
-      .from('orders')
-      .select('order_code')
-      .eq('order_code', order.id)
-      .maybeSingle();
-
-    if (lookupError) {
-      throw new Error(`Supabase lookup error: ${lookupError.message}`);
-    }
-
-    if (existingRow) {
-      const {data: updatedRow, error: updateError} = await supabase
+    try {
+      const rowPayload = toSupabaseOrderRow(order);
+      const {data: existingRow, error: lookupError} = await supabase
         .from('orders')
-        .update(rowPayload)
+        .select('order_code')
         .eq('order_code', order.id)
-        .select('*')
         .maybeSingle();
 
-      if (updateError) {
-        throw new Error(`Supabase update error: ${updateError.message}`);
-      }
-      if (updatedRow) {
-        const mapped = mapSupabaseRowToAdminOrder(updatedRow as Record<string, unknown>);
-        if (mapped) persistedOrder = {...order, ...mapped};
-      }
-    } else {
-      const {data: insertedRow, error: insertError} = await supabase
-        .from('orders')
-        .insert(rowPayload)
-        .select('*')
-        .maybeSingle();
+      if (lookupError) {
+        if (!isSupabaseNetworkError(lookupError.message)) {
+          throw new Error(`Supabase lookup error: ${lookupError.message}`);
+        }
+        console.warn('[orders] Supabase unreachable on save, writing local store');
+      } else if (existingRow) {
+        const {data: updatedRow, error: updateError} = await supabase
+          .from('orders')
+          .update(rowPayload)
+          .eq('order_code', order.id)
+          .select('*')
+          .maybeSingle();
 
-      if (insertError) {
-        throw new Error(`Supabase insert error: ${insertError.message}`);
+        if (updateError) {
+          if (!isSupabaseNetworkError(updateError.message)) {
+            throw new Error(`Supabase update error: ${updateError.message}`);
+          }
+        } else if (updatedRow) {
+          const mapped = mapSupabaseRowToAdminOrder(updatedRow as Record<string, unknown>);
+          if (mapped) persistedOrder = {...order, ...mapped};
+        }
+      } else {
+        const {data: insertedRow, error: insertError} = await supabase
+          .from('orders')
+          .insert(rowPayload)
+          .select('*')
+          .maybeSingle();
+
+        if (insertError) {
+          if (!isSupabaseNetworkError(insertError.message)) {
+            throw new Error(`Supabase insert error: ${insertError.message}`);
+          }
+        } else if (insertedRow) {
+          const mapped = mapSupabaseRowToAdminOrder(insertedRow as Record<string, unknown>);
+          if (mapped) persistedOrder = {...order, ...mapped};
+        }
       }
-      if (insertedRow) {
-        const mapped = mapSupabaseRowToAdminOrder(insertedRow as Record<string, unknown>);
-        if (mapped) persistedOrder = {...order, ...mapped};
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSupabaseNetworkError(msg)) {
+        throw err;
       }
+      console.warn('[orders] Supabase network error on saveOrderToHistory, writing local store');
     }
   }
 
@@ -652,28 +749,203 @@ export async function saveOrderToHistory(order: AdminOrder): Promise<AdminOrder[
   return updatedLocal;
 }
 
+export async function saveOrderPdf(
+  orderCode: string,
+  pdfBuffer: Buffer,
+  fileName = 'order.pdf',
+): Promise<{
+  hasPdf: boolean;
+  pdfUrl: string;
+  pdfFileName: string;
+  pdfDataUrl?: string;
+}> {
+  const safeKey = safePdfStorageKey(orderCode);
+  const safeFileName = cleanText(fileName, 120, `${safeKey}.pdf`);
+
+  getGlobalPdfMap().set(safeKey, {buffer: pdfBuffer, fileName: safeFileName});
+
+  try {
+    const dir = resolvePdfDirPath();
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, {recursive: true});
+    }
+    fs.writeFileSync(path.join(dir, `${safeKey}.pdf`), pdfBuffer);
+  } catch {
+    // In-memory store remains active if filesystem is read-only
+  }
+
+  const supabase = getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const storagePath = `${safeKey}.pdf`;
+      let {error} = await supabase.storage.from(SUPABASE_PDF_BUCKET).upload(storagePath, pdfBuffer, {
+        contentType: 'application/pdf',
+        upsert: true,
+      });
+      if (
+        error &&
+        (error.message.toLowerCase().includes('not found') ||
+          error.message.toLowerCase().includes('does not exist'))
+      ) {
+        await supabase.storage.createBucket(SUPABASE_PDF_BUCKET, {public: false});
+        const retry = await supabase.storage.from(SUPABASE_PDF_BUCKET).upload(storagePath, pdfBuffer, {
+          contentType: 'application/pdf',
+          upsert: true,
+        });
+        error = retry.error;
+      }
+    } catch {
+      // Keep local/memory PDF fallback if storage upload fails
+    }
+  }
+
+  const pdfUrl = buildOrderPdfApiUrl(orderCode);
+  const pdfDataUrl =
+    pdfBuffer.length <= 1_500_000
+      ? `data:application/pdf;base64,${pdfBuffer.toString('base64')}`
+      : undefined;
+
+  return {
+    hasPdf: true,
+    pdfUrl,
+    pdfFileName: safeFileName,
+    ...(pdfDataUrl ? {pdfDataUrl} : {}),
+  };
+}
+
+export async function readOrderPdf(
+  orderCode: string,
+): Promise<{buffer: Buffer; fileName: string} | null> {
+  const safeKey = safePdfStorageKey(orderCode);
+  const cached = getGlobalPdfMap().get(safeKey);
+  if (cached && cached.buffer.length > 0) {
+    return cached;
+  }
+
+  const supabase = getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const {data, error} = await supabase.storage
+        .from(SUPABASE_PDF_BUCKET)
+        .download(`${safeKey}.pdf`);
+      if (!error && data) {
+        const arrayBuf = await data.arrayBuffer();
+        const buf = Buffer.from(arrayBuf);
+        if (buf.length > 0) {
+          const entry = {buffer: buf, fileName: `${safeKey}.pdf`};
+          getGlobalPdfMap().set(safeKey, entry);
+          return entry;
+        }
+      }
+    } catch {
+      // Fall back to local disk
+    }
+  }
+
+  try {
+    const filePath = path.join(resolvePdfDirPath(), `${safeKey}.pdf`);
+    if (fs.existsSync(filePath)) {
+      const buf = fs.readFileSync(filePath);
+      if (buf.length > 0) {
+        const entry = {buffer: buf, fileName: `${safeKey}.pdf`};
+        getGlobalPdfMap().set(safeKey, entry);
+        return entry;
+      }
+    }
+  } catch {
+    // Ignore disk read failure
+  }
+
+  return null;
+}
+
+export async function listStoredPdfKeys(): Promise<Set<string>> {
+  const keys = new Set<string>(getGlobalPdfMap().keys());
+
+  try {
+    const dir = resolvePdfDirPath();
+    if (fs.existsSync(dir)) {
+      for (const name of fs.readdirSync(dir)) {
+        if (name.toLowerCase().endsWith('.pdf')) {
+          keys.add(name.slice(0, -4));
+        }
+      }
+    }
+  } catch {
+    // Ignore disk list error
+  }
+
+  const supabase = getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const {data, error} = await supabase.storage.from(SUPABASE_PDF_BUCKET).list('', {limit: 500});
+      if (!error && Array.isArray(data)) {
+        for (const item of data) {
+          if (item && typeof item.name === 'string' && item.name.toLowerCase().endsWith('.pdf')) {
+            keys.add(item.name.slice(0, -4));
+          }
+        }
+      }
+    } catch {
+      // Ignore storage list error
+    }
+  }
+
+  return keys;
+}
+
 export async function getOrderByCode(orderCode: string): Promise<AdminOrder | null> {
   const normalizedCode = cleanText(orderCode, 60).replace(/^#/, '');
   if (!normalizedCode) return null;
 
+  const storedPdfKeys = await listStoredPdfKeys();
+  const withPdfFields = (order: AdminOrder): AdminOrder => {
+    const hasStoredPdf =
+      storedPdfKeys.has(safePdfStorageKey(order.id)) ||
+      Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
+    if (!hasStoredPdf) return order;
+    return {
+      ...order,
+      hasPdf: true,
+      pdfUrl: order.pdfUrl || buildOrderPdfApiUrl(order.id),
+      pdfFileName: order.pdfFileName || `${order.id}.pdf`,
+    };
+  };
+
   const supabase = getSupabaseAdminClient();
   if (supabase) {
-    const {data, error} = await supabase
-      .from('orders')
-      .select('*')
-      .eq('order_code', normalizedCode)
-      .maybeSingle();
+    try {
+      const {data, error} = await supabase
+        .from('orders')
+        .select('*')
+        .eq('order_code', normalizedCode)
+        .maybeSingle();
 
-    if (error) {
-      throw new Error(`Supabase receipt query error: ${error.message}`);
-    }
-    if (data) {
-      return mapSupabaseRowToAdminOrder(data as Record<string, unknown>);
+      if (error) {
+        if (!isSupabaseNetworkError(error.message)) {
+          throw new Error(`Supabase receipt query error: ${error.message}`);
+        }
+      } else if (data) {
+        const mapped = mapSupabaseRowToAdminOrder(data as Record<string, unknown>);
+        if (mapped) {
+          const localMatch = readLocalOrders().find((o) => o.id.replace(/^#/, '') === normalizedCode);
+          return withPdfFields({
+            ...(localMatch || {}),
+            ...mapped,
+          });
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSupabaseNetworkError(msg)) {
+        throw err;
+      }
     }
   }
 
   const localOrders = readLocalOrders();
-  return localOrders.find((o) => o.id.replace(/^#/, '') === normalizedCode) ?? null;
+  const found = localOrders.find((o) => o.id.replace(/^#/, '') === normalizedCode);
+  return found ? withPdfFields(found) : null;
 }
 
 export async function updateOrderStatusInStore(
@@ -687,18 +959,26 @@ export async function updateOrderStatusInStore(
   let updatedFromSupabase: AdminOrder | null = null;
 
   if (supabase) {
-    const {data, error} = await supabase
-      .from('orders')
-      .update({payment_status: nextStatus})
-      .eq('order_code', normalizedCode)
-      .select('*')
-      .maybeSingle();
+    try {
+      const {data, error} = await supabase
+        .from('orders')
+        .update({payment_status: nextStatus})
+        .eq('order_code', normalizedCode)
+        .select('*')
+        .maybeSingle();
 
-    if (error) {
-      throw new Error(`Supabase status update error: ${error.message}`);
-    }
-    if (data) {
-      updatedFromSupabase = mapSupabaseRowToAdminOrder(data as Record<string, unknown>);
+      if (error) {
+        if (!isSupabaseNetworkError(error.message)) {
+          throw new Error(`Supabase status update error: ${error.message}`);
+        }
+      } else if (data) {
+        updatedFromSupabase = mapSupabaseRowToAdminOrder(data as Record<string, unknown>);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSupabaseNetworkError(msg)) {
+        throw err;
+      }
     }
   }
 
@@ -1344,6 +1624,66 @@ export function extractBase64PdfFromObject(obj: Record<string, unknown>): {
   }
 
   return null;
+}
+
+export function extractPdfUrlFromObject(obj: Record<string, unknown>): {
+  url: string;
+  fileName?: string;
+} | null {
+  const candidates: unknown[] = [
+    obj.pdfUrl,
+    obj.pdf_url,
+    obj.receiptPdfUrl,
+    obj.receipt_pdf_url,
+    obj.documentUrl,
+    obj.document_url,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && /^https:\/\//i.test(candidate.trim())) {
+      return {
+        url: candidate.trim(),
+        fileName: typeof obj.fileName === 'string' ? obj.fileName : undefined,
+      };
+    }
+  }
+  return null;
+}
+
+export async function fetchAllowlistedPdfUrl(urlStr: string): Promise<Buffer | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+
+  const host = parsed.hostname.toLowerCase();
+  const isAllowedHost =
+    host === 'gg-six-sepia.vercel.app' ||
+    host.endsWith('.supabase.co');
+  if (!isAllowedHost) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(parsed.toString(), {
+      method: 'GET',
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const arr = await res.arrayBuffer();
+    const buf = Buffer.from(arr);
+    if (buf.length === 0 || buf.length > MAX_PDF_BYTES || !isPdfBuffer(buf)) {
+      return null;
+    }
+    return buf;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function sendJson(res: VercelResponse, statusCode: number, payload: unknown): void {

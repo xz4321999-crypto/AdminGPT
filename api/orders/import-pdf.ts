@@ -7,12 +7,15 @@ import {
   decodeBase64Pdf,
   extractBase64PdfFromObject,
   extractConnectionKey,
+  extractPdfUrlFromObject,
+  fetchAllowlistedPdfUrl,
   getHeader,
   isAuthConfigured,
   isSameHostOrigin,
   parseMultipartPdf,
   parseRequestBody,
   readRequestBuffer,
+  saveOrderPdf,
   saveOrderToHistory,
   sendJson,
   verifyConnectionKey,
@@ -30,6 +33,7 @@ export async function handlePdfImportRequest(
   const contentType = getHeader(req, 'content-type').toLowerCase();
 
   let pdfBuffer: Buffer | null = null;
+  let pdfUrlToFetch: string | null = null;
   let fileName = 'order.pdf';
   let bodyRecord: Record<string, unknown> = {};
   let explicitKeyFromPayload = '';
@@ -86,23 +90,30 @@ export async function handlePdfImportRequest(
     }
 
     bodyRecord = jsonBody as Record<string, unknown>;
-    const extracted = extractBase64PdfFromObject(bodyRecord);
-    if (!extracted) {
-      sendJson(res, 400, {
-        ok: false,
-        error: 'ไม่พบข้อมูลไฟล์ PDF (รองรับ pdfBase64, fileBase64, application/pdf หรือ multipart/form-data)',
-      });
-      return;
-    }
-
-    pdfBuffer = decodeBase64Pdf(extracted.base64);
-    if (!pdfBuffer) {
-      sendJson(res, 400, {ok: false, error: 'ข้อมูล Base64 ของไฟล์ PDF ไม่ถูกต้อง'});
-      return;
-    }
-    fileName = cleanText(extracted.fileName ?? bodyRecord.fileName, 120, 'order.pdf');
     explicitKeyFromPayload =
       typeof bodyRecord.connectionKey === 'string' ? bodyRecord.connectionKey : '';
+
+    const extracted = extractBase64PdfFromObject(bodyRecord);
+    if (extracted) {
+      pdfBuffer = decodeBase64Pdf(extracted.base64);
+      if (!pdfBuffer) {
+        sendJson(res, 400, {ok: false, error: 'ข้อมูล Base64 ของไฟล์ PDF ไม่ถูกต้อง'});
+        return;
+      }
+      fileName = cleanText(extracted.fileName ?? bodyRecord.fileName, 120, 'order.pdf');
+    } else {
+      const urlCandidate = extractPdfUrlFromObject(bodyRecord);
+      if (!urlCandidate) {
+        sendJson(res, 400, {
+          ok: false,
+          error:
+            'ไม่พบข้อมูลไฟล์ PDF (รองรับ pdfBase64, fileBase64, pdfUrl, application/pdf หรือ multipart/form-data)',
+        });
+        return;
+      }
+      pdfUrlToFetch = urlCandidate.url;
+      fileName = cleanText(urlCandidate.fileName ?? bodyRecord.fileName, 120, 'order.pdf');
+    }
   }
 
   const isSameOriginAdminUpload =
@@ -130,19 +141,41 @@ export async function handlePdfImportRequest(
     }
   }
 
+  if (!pdfBuffer && pdfUrlToFetch) {
+    pdfBuffer = await fetchAllowlistedPdfUrl(pdfUrlToFetch);
+    if (!pdfBuffer) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'ไม่สามารถดาวน์โหลดไฟล์ PDF จาก URL ที่ส่งมาได้ หรือโฮสต์ไม่ได้รับอนุญาต',
+      });
+      return;
+    }
+  }
+
+  if (!pdfBuffer) {
+    sendJson(res, 400, {ok: false, error: 'ไม่พบข้อมูลไฟล์ PDF'});
+    return;
+  }
+
   try {
-    const order = await extractOrderFromPdf({
+    const extractedOrder = await extractOrderFromPdf({
       pdfBuffer,
       fileName,
       source: cleanText(bodyRecord.source, 100, STOREFRONT_ORIGIN.replace(/^https?:\/\//, '')),
       originHeader: origin,
       overrides: {
-        id: cleanText(bodyRecord.id ?? bodyRecord.orderId, 40) || undefined,
-        trackingCode: cleanText(bodyRecord.trackingCode, 40) || undefined,
-        paymentStatus: cleanText(bodyRecord.paymentStatus, 40) || undefined,
+        id: cleanText(bodyRecord.id ?? bodyRecord.orderId ?? bodyRecord.order_code, 40) || undefined,
+        trackingCode: cleanText(bodyRecord.trackingCode ?? bodyRecord.tracking_code, 40) || undefined,
+        paymentStatus: cleanText(bodyRecord.paymentStatus ?? bodyRecord.payment_status, 40) || undefined,
         notes: cleanText(bodyRecord.notes, 300) || undefined,
       },
     });
+
+    const pdfMeta = await saveOrderPdf(extractedOrder.id, pdfBuffer, fileName);
+    const order = {
+      ...extractedOrder,
+      ...pdfMeta,
+    };
 
     await saveOrderToHistory(order);
     sendJson(res, 201, {

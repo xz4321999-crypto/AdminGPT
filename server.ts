@@ -5,6 +5,7 @@ import bridgeSetupHandler from './api/bridge/setup.ts';
 import bridgeStatusHandler from './api/bridge/status.ts';
 import ordersHandler from './api/orders.ts';
 import importPdfHandler from './api/orders/import-pdf.ts';
+import orderPdfHandler from './api/orders/pdf.ts';
 import orderStatusHandler from './api/orders/[id]/status.ts';
 import receiptHandler from './api/receipt.ts';
 
@@ -26,6 +27,10 @@ async function startServer() {
 
   app.all('/api/orders/import-pdf', (req: Request, res: Response) => {
     void importPdfHandler(req, res);
+  });
+
+  app.all('/api/orders/pdf', (req: Request, res: Response) => {
+    void orderPdfHandler(req, res);
   });
 
   app.all('/api/orders', (req: Request, res: Response) => {
