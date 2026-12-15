@@ -22,6 +22,7 @@ import {
   RefreshCw,
   Search,
   ShoppingBag,
+  Trash2,
   Truck,
   Wallet,
   XCircle,
@@ -31,11 +32,13 @@ import {ReceiptModal} from './components/ReceiptModal';
 import {INITIAL_ADMIN_ORDERS, STORE_IDENTITY} from './data/orders';
 import type {AdminOrder, FulfillmentStatus, PaymentStatus} from './types/orders';
 
-const ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v1';
+const LEGACY_ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v1';
+const ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v2';
 
 function loadSavedOrderHistory(): AdminOrder[] {
   if (typeof window === 'undefined') return INITIAL_ADMIN_ORDERS;
   try {
+    window.localStorage.removeItem(LEGACY_ORDER_HISTORY_STORAGE_KEY);
     const raw = window.localStorage.getItem(ORDER_HISTORY_STORAGE_KEY);
     if (!raw) return INITIAL_ADMIN_ORDERS;
     const parsed = JSON.parse(raw);
@@ -108,6 +111,34 @@ function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): Admi
   return sortOrdersNewestFirst(result);
 }
 
+function syncServerOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): AdminOrder[] {
+  const existingById = new Map<string, AdminOrder>();
+  for (const order of existing) {
+    if (order && typeof order.id === 'string') {
+      existingById.set(order.id, order);
+    }
+  }
+  const seen = new Set<string>();
+  const synced: AdminOrder[] = [];
+  for (const order of incoming) {
+    if (!order || typeof order.id !== 'string' || seen.has(order.id)) continue;
+    seen.add(order.id);
+    const prev = existingById.get(order.id);
+    synced.push({
+      ...order,
+      fulfillmentStatus: order.fulfillmentStatus || prev?.fulfillmentStatus,
+      orderStatusText: order.orderStatusText || prev?.orderStatusText,
+      hasPdf: Boolean(
+        order.hasPdf || prev?.hasPdf || order.pdfUrl || prev?.pdfUrl || prev?.pdfDataUrl,
+      ),
+      pdfUrl: order.pdfUrl || prev?.pdfUrl,
+      pdfFileName: order.pdfFileName || prev?.pdfFileName,
+      pdfDataUrl: order.pdfDataUrl || prev?.pdfDataUrl,
+    });
+  }
+  return sortOrdersNewestFirst(synced);
+}
+
 function isSafeSlipUrl(url?: string): boolean {
   if (!url) return false;
   if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(url)) return true;
@@ -163,6 +194,8 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [isImportingPdf, setIsImportingPdf] = useState(false);
   const [isDraggingPdf, setIsDraggingPdf] = useState(false);
+  const [isConfirmingClearAll, setIsConfirmingClearAll] = useState(false);
+  const [isClearingHistory, setIsClearingHistory] = useState(false);
   const [incomingBanner, setIncomingBanner] = useState<{
     message: string;
     tone: 'info' | 'error';
@@ -265,7 +298,7 @@ export default function App() {
           if (o?.id) knownOrderIdsRef.current.add(o.id);
         }
         hasCompletedInitialFetchRef.current = true;
-        setOrders((prev) => mergeOrderHistory(incoming, prev));
+        setOrders((prev) => syncServerOrderHistory(incoming, prev));
       }
     } catch {
       if (showSpinner) {
@@ -774,6 +807,43 @@ export default function App() {
     });
   };
 
+  const handleClearAllOrders = async () => {
+    setIsClearingHistory(true);
+    try {
+      const res = await fetch('/api/orders/clear', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {error?: string};
+        setIncomingBanner({
+          message: data.error || 'ไม่สามารถล้างประวัติการสั่งซื้อได้',
+          tone: 'error',
+        });
+        return;
+      }
+      knownOrderIdsRef.current.clear();
+      setOrders([]);
+      setSelectedOrderForReceipt(null);
+      setIsConfirmingClearAll(false);
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(LEGACY_ORDER_HISTORY_STORAGE_KEY);
+        window.localStorage.removeItem(ORDER_HISTORY_STORAGE_KEY);
+      }
+      setIncomingBanner({
+        message: 'ล้างประวัติการสั่งซื้อทั้งหมดเรียบร้อยแล้ว',
+        tone: 'info',
+      });
+    } catch {
+      setIncomingBanner({
+        message: 'ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อล้างประวัติการสั่งซื้อได้',
+        tone: 'error',
+      });
+    } finally {
+      setIsClearingHistory(false);
+    }
+  };
+
   const handleCreateOrder = async (newOrder: AdminOrder) => {
     const orderWithSource: AdminOrder = {...newOrder, source: 'admin-dashboard'};
     try {
@@ -1031,8 +1101,44 @@ export default function App() {
               <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin text-[#00e5ff]' : ''}`} />
               <span>ซิงก์คำสั่งซื้อ</span>
             </button>
+            {orders.length > 0 && !isConfirmingClearAll && (
+              <button
+                type="button"
+                onClick={() => setIsConfirmingClearAll(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#132942] border border-[#d946ef]/45 text-xs font-medium text-[#f5d0fe] hover:bg-[#d946ef]/15 hover:border-[#d946ef] transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>ล้างประวัติทั้งหมด</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {isConfirmingClearAll && (
+          <div className="p-4 rounded-xl bg-[#132942] border border-[#d946ef] flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs sm:text-sm text-[#f5d0fe] font-medium">
+              ยืนยันล้างประวัติการสั่งซื้อทั้งหมด ({orders.length} รายการ) จากฐานข้อมูลและทุกหน้าจอ?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isClearingHistory}
+                onClick={handleClearAllOrders}
+                className="px-3.5 py-1.5 rounded-md bg-[#d946ef] text-white text-xs font-bold hover:bg-[#c026d3] transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {isClearingHistory ? 'กำลังล้างข้อมูล...' : 'ยืนยันล้างทั้งหมด'}
+              </button>
+              <button
+                type="button"
+                disabled={isClearingHistory}
+                onClick={() => setIsConfirmingClearAll(false)}
+                className="px-3.5 py-1.5 rounded-md bg-[#091522] border border-[#CBD5E1]/30 text-xs text-[#CBD5E1] hover:text-white transition-colors cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+            </div>
+          </div>
+        )}
 
         {!bridgeStatus.configured && (
           <form

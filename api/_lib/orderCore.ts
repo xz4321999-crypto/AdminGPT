@@ -731,6 +731,48 @@ export async function writeOrders(orders: AdminOrder[]): Promise<void> {
   }
 }
 
+export async function clearAllOrdersInStore(): Promise<void> {
+  const supabase = getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const {error} = await supabase.from('orders').delete().neq('order_code', '');
+      if (error && !isSupabaseNetworkError(error.message)) {
+        throw new Error(`Supabase clearOrders error: ${error.message}`);
+      }
+      const {data: pdfFiles} = await supabase.storage.from(SUPABASE_PDF_BUCKET).list('', {limit: 500});
+      if (Array.isArray(pdfFiles) && pdfFiles.length > 0) {
+        const names = pdfFiles
+          .map((item) => (item && typeof item.name === 'string' ? item.name : ''))
+          .filter(Boolean);
+        if (names.length > 0) {
+          await supabase.storage.from(SUPABASE_PDF_BUCKET).remove(names);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSupabaseNetworkError(msg)) {
+        throw err;
+      }
+    }
+  }
+
+  getGlobalPdfMap().clear();
+  try {
+    const dir = resolvePdfDirPath();
+    if (fs.existsSync(dir)) {
+      for (const name of fs.readdirSync(dir)) {
+        if (name.toLowerCase().endsWith('.pdf')) {
+          fs.unlinkSync(path.join(dir, name));
+        }
+      }
+    }
+  } catch {
+    // Ignore local PDF cleanup errors
+  }
+
+  await writeOrders([]);
+}
+
 export async function saveOrderToHistory(order: AdminOrder): Promise<AdminOrder[]> {
   const supabase = getSupabaseAdminClient();
   let persistedOrder = order;

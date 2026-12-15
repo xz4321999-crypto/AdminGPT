@@ -4,6 +4,7 @@ import express, {type Request, type Response} from 'express';
 import bridgeSetupHandler from './api/bridge/setup.ts';
 import bridgeStatusHandler from './api/bridge/status.ts';
 import ordersHandler from './api/orders.ts';
+import clearOrdersHandler from './api/orders/clear.ts';
 import importPdfHandler from './api/orders/import-pdf.ts';
 import orderPdfHandler from './api/orders/pdf.ts';
 import orderStatusHandler from './api/orders/[id]/status.ts';
@@ -31,6 +32,10 @@ async function startServer() {
 
   app.all('/api/orders/pdf', (req: Request, res: Response) => {
     void orderPdfHandler(req, res);
+  });
+
+  app.all('/api/orders/clear', (req: Request, res: Response) => {
+    void clearOrdersHandler(req, res);
   });
 
   app.all('/api/orders', (req: Request, res: Response) => {
