@@ -16,18 +16,20 @@ import {
   FileUp,
   KeyRound,
   MapPin,
+  PackageCheck,
   Phone,
   Plus,
   RefreshCw,
   Search,
   ShoppingBag,
+  Truck,
   Wallet,
   XCircle,
 } from 'lucide-react';
 import {CreateOrderModal} from './components/CreateOrderModal';
 import {ReceiptModal} from './components/ReceiptModal';
 import {INITIAL_ADMIN_ORDERS, STORE_IDENTITY} from './data/orders';
-import type {AdminOrder, PaymentStatus} from './types/orders';
+import type {AdminOrder, FulfillmentStatus, PaymentStatus} from './types/orders';
 
 const ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v1';
 
@@ -122,10 +124,39 @@ interface BridgeStatus {
   source: 'env' | 'claimed' | 'unconfigured';
 }
 
+type OrderStatusFilter = 'all' | FulfillmentStatus | 'paid';
+
+function getEffectiveFulfillmentStatus(order: AdminOrder): FulfillmentStatus {
+  if (order.fulfillmentStatus) return order.fulfillmentStatus;
+  if (order.paymentStatus === 'cancelled') return 'cancelled';
+  const text = (order.orderStatusText || '').toLowerCase();
+  if (text.includes('จัดส่งสำเร็จ') || text.includes('delivered') || text.includes('completed')) {
+    return 'delivered';
+  }
+  if (text.includes('กำลังจัดส่ง') || text.includes('shipping') || text.includes('shipped')) {
+    return 'shipping';
+  }
+  return 'pending';
+}
+
+function getFulfillmentLabel(status: FulfillmentStatus): string {
+  switch (status) {
+    case 'shipping':
+      return 'กำลังจัดส่ง';
+    case 'delivered':
+      return 'จัดส่งสำเร็จ';
+    case 'cancelled':
+      return 'ยกเลิก';
+    case 'pending':
+    default:
+      return 'รอดำเนินการ';
+  }
+}
+
 export default function App() {
   const [orders, setOrders] = useState<AdminOrder[]>(() => loadSavedOrderHistory());
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | PaymentStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<OrderStatusFilter>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'web'>('all');
   const [selectedOrderForReceipt, setSelectedOrderForReceipt] = useState<AdminOrder | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -137,6 +168,8 @@ export default function App() {
     tone: 'info' | 'error';
   } | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const knownOrderIdsRef = useRef<Set<string>>(new Set(loadSavedOrderHistory().map((o) => o.id)));
+  const hasCompletedInitialFetchRef = useRef(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>({
     configured: true,
     source: 'claimed',
@@ -212,6 +245,26 @@ export default function App() {
       const data = await res.json();
       if (Array.isArray(data.orders)) {
         const incoming = data.orders as AdminOrder[];
+        if (hasCompletedInitialFetchRef.current) {
+          const newlyArrived = incoming.filter((o) => o?.id && !knownOrderIdsRef.current.has(o.id));
+          if (newlyArrived.length > 0) {
+            const latest = newlyArrived[0];
+            setIncomingBanner({
+              message:
+                newlyArrived.length === 1
+                  ? `มีคำสั่งซื้อใหม่เข้ามา: #${latest.id} · ${latest.customerName} (฿${(
+                      latest.totalAmount ??
+                      latest.items.reduce((s, i) => s + i.quantity * i.unitPriceTHB, 0)
+                    ).toLocaleString()})`
+                  : `มีคำสั่งซื้อใหม่เข้ามา ${newlyArrived.length} รายการ (ล่าสุด #${latest.id})`,
+              tone: 'info',
+            });
+          }
+        }
+        for (const o of incoming) {
+          if (o?.id) knownOrderIdsRef.current.add(o.id);
+        }
+        hasCompletedInitialFetchRef.current = true;
         setOrders((prev) => mergeOrderHistory(incoming, prev));
       }
     } catch {
@@ -227,6 +280,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    for (const o of orders) {
+      if (o?.id) knownOrderIdsRef.current.add(o.id);
+    }
     saveOrderHistory(orders);
   }, [orders]);
 
@@ -390,14 +446,28 @@ export default function App() {
     [],
   );
 
-  // Load bridge status & persisted orders on mount + poll every 8 seconds
+  // Load bridge status & persisted orders on mount + auto-refresh every 4 seconds & on focus
   useEffect(() => {
     fetchBridgeStatus();
     fetchOrdersFromServer(false);
     const interval = window.setInterval(() => {
       fetchOrdersFromServer(false);
-    }, 8000);
-    return () => window.clearInterval(interval);
+    }, 4000);
+    const handleFocus = () => {
+      fetchOrdersFromServer(false);
+    };
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        fetchOrdersFromServer(false);
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [fetchBridgeStatus, fetchOrdersFromServer]);
 
   // Listen for URL query (?order=JSON&key=... or ?receipt=GP-XXXX) or postMessage (JSON or PDF) from https://gg-six-sepia.vercel.app/
@@ -598,7 +668,10 @@ export default function App() {
 
   const summary = useMemo(() => {
     const paidOrders = orders.filter((o) => o.paymentStatus === 'paid');
-    const pendingOrders = orders.filter((o) => o.paymentStatus === 'pending');
+    const pendingOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'pending');
+    const shippingOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'shipping');
+    const deliveredOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'delivered');
+    const cancelledOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'cancelled');
     const totalRevenue = paidOrders.reduce((sum, o) => sum + calcOrderTotal(o), 0);
     const webOrdersCount = orders.filter((o) => o.source === 'gg-six-sepia.vercel.app').length;
     return {
@@ -606,6 +679,9 @@ export default function App() {
       totalCount: orders.length,
       paidCount: paidOrders.length,
       pendingCount: pendingOrders.length,
+      shippingCount: shippingOrders.length,
+      deliveredCount: deliveredOrders.length,
+      cancelledCount: cancelledOrders.length,
       webOrdersCount,
     };
   }, [orders]);
@@ -613,11 +689,19 @@ export default function App() {
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const matched = orders.filter((order) => {
-      if (statusFilter !== 'all' && order.paymentStatus !== statusFilter) return false;
+      const effectiveFulfillment = getEffectiveFulfillmentStatus(order);
+      if (statusFilter === 'paid') {
+        if (order.paymentStatus !== 'paid') return false;
+      } else if (statusFilter !== 'all') {
+        if (effectiveFulfillment !== statusFilter) return false;
+      }
       if (sourceFilter === 'web' && order.source !== 'gg-six-sepia.vercel.app') return false;
       if (!q) return true;
       const itemMatch = order.items.some(
-        (item) => item.name.toLowerCase().includes(q) || item.sku.toLowerCase().includes(q),
+        (item) =>
+          item.name.toLowerCase().includes(q) ||
+          item.sku.toLowerCase().includes(q) ||
+          (item.option?.toLowerCase().includes(q) ?? false),
       );
       return (
         order.id.toLowerCase().includes(q) ||
@@ -627,28 +711,67 @@ export default function App() {
         order.customerPhone.toLowerCase().includes(q) ||
         order.customerContact.toLowerCase().includes(q) ||
         order.shippingAddress.toLowerCase().includes(q) ||
+        (order.notes?.toLowerCase().includes(q) ?? false) ||
         itemMatch
       );
     });
     return sortOrdersNewestFirst(matched);
   }, [orders, searchQuery, statusFilter, sourceFilter]);
 
-  const handleMarkAsPaid = async (orderId: string) => {
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? {...o, paymentStatus: 'paid'} : o)),
-    );
-    setSelectedOrderForReceipt((prev) =>
-      prev && prev.id === orderId ? {...prev, paymentStatus: 'paid'} : prev,
-    );
+  const handleUpdateOrderStatus = async (
+    orderId: string,
+    patch: {
+      fulfillmentStatus?: FulfillmentStatus;
+      paymentStatus?: PaymentStatus;
+      orderStatusText?: string;
+    },
+  ) => {
+    const applyPatch = (o: AdminOrder): AdminOrder => {
+      const nextFulfillment = patch.fulfillmentStatus ?? getEffectiveFulfillmentStatus(o);
+      const nextPayment: PaymentStatus =
+        patch.paymentStatus ??
+        (nextFulfillment === 'cancelled'
+          ? 'cancelled'
+          : nextFulfillment === 'delivered'
+            ? 'paid'
+            : o.paymentStatus);
+      const nextText = patch.orderStatusText ?? getFulfillmentLabel(nextFulfillment);
+      return {
+        ...o,
+        paymentStatus: nextPayment,
+        fulfillmentStatus: nextFulfillment,
+        orderStatusText: nextText,
+      };
+    };
+
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? applyPatch(o) : o)));
+    setSelectedOrderForReceipt((prev) => (prev && prev.id === orderId ? applyPatch(prev) : prev));
+
     try {
-      await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
+      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
         method: 'PATCH',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({paymentStatus: 'paid'}),
+        body: JSON.stringify(patch),
       });
+      if (res.ok) {
+        const data = (await res.json()) as {order?: AdminOrder};
+        if (data.order) {
+          const updated = data.order;
+          setOrders((prev) => prev.map((o) => (o.id === updated.id ? {...o, ...updated} : o)));
+          setSelectedOrderForReceipt((prev) =>
+            prev && prev.id === updated.id ? {...prev, ...updated} : prev,
+          );
+        }
+      }
     } catch {
       // Optimistic state kept
     }
+  };
+
+  const handleMarkAsPaid = async (orderId: string) => {
+    await handleUpdateOrderStatus(orderId, {
+      paymentStatus: 'paid',
+    });
   };
 
   const handleCreateOrder = async (newOrder: AdminOrder) => {
@@ -675,28 +798,113 @@ export default function App() {
     setSelectedOrderForReceipt(orderWithSource);
   };
 
-  const renderStatus = (status: PaymentStatus) => {
-    if (status === 'paid') {
+  const renderOrderStatusBadge = (order: AdminOrder) => {
+    const fulfillment = getEffectiveFulfillmentStatus(order);
+    if (fulfillment === 'delivered') {
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#00e5ff] whitespace-nowrap">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>ชำระเงินแล้ว</span>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#10b981] whitespace-nowrap">
+          <PackageCheck className="w-4 h-4 shrink-0" />
+          <span>จัดส่งสำเร็จ</span>
         </span>
       );
     }
-    if (status === 'pending') {
+    if (fulfillment === 'shipping') {
       return (
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#f0b940] whitespace-nowrap">
-          <Clock className="w-4 h-4 shrink-0" />
-          <span>รอตรวจสอบ</span>
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#00e5ff] whitespace-nowrap">
+          <Truck className="w-4 h-4 shrink-0" />
+          <span>กำลังจัดส่ง</span>
+        </span>
+      );
+    }
+    if (fulfillment === 'cancelled') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#d946ef] whitespace-nowrap">
+          <XCircle className="w-4 h-4 shrink-0" />
+          <span>ยกเลิก</span>
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#d946ef] whitespace-nowrap">
-        <XCircle className="w-4 h-4 shrink-0" />
-        <span>ยกเลิก</span>
+      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#f0b940] whitespace-nowrap">
+        <Clock className="w-4 h-4 shrink-0" />
+        <span>รอดำเนินการ</span>
       </span>
+    );
+  };
+
+  const renderStatusActions = (order: AdminOrder) => {
+    const fulfillment = getEffectiveFulfillmentStatus(order);
+    return (
+      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        {fulfillment !== 'shipping' && fulfillment !== 'delivered' && fulfillment !== 'cancelled' && (
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdateOrderStatus(order.id, {
+                fulfillmentStatus: 'shipping',
+                orderStatusText: 'กำลังจัดส่ง',
+              })
+            }
+            className="px-2 py-1 rounded border border-[#00e5ff]/55 bg-[#00e5ff]/10 text-[#00e5ff] text-[11px] font-semibold hover:bg-[#00e5ff]/20 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            กำลังจัดส่ง
+          </button>
+        )}
+        {fulfillment !== 'delivered' && fulfillment !== 'cancelled' && (
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdateOrderStatus(order.id, {
+                fulfillmentStatus: 'delivered',
+                paymentStatus: 'paid',
+                orderStatusText: 'จัดส่งสำเร็จ',
+              })
+            }
+            className="px-2 py-1 rounded border border-[#10b981]/55 bg-[#10b981]/10 text-[#10b981] text-[11px] font-semibold hover:bg-[#10b981]/20 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            จัดส่งสำเร็จ
+          </button>
+        )}
+        {order.paymentStatus === 'pending' && fulfillment !== 'cancelled' && (
+          <button
+            type="button"
+            onClick={() => handleMarkAsPaid(order.id)}
+            className="px-2 py-1 rounded border border-[#f0b940]/55 bg-[#f0b940]/10 text-[#f0b940] text-[11px] font-semibold hover:bg-[#f0b940]/20 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            อนุมัติยอดชำระ
+          </button>
+        )}
+        {fulfillment !== 'cancelled' && fulfillment !== 'delivered' && (
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdateOrderStatus(order.id, {
+                fulfillmentStatus: 'cancelled',
+                paymentStatus: 'cancelled',
+                orderStatusText: 'ยกเลิก',
+              })
+            }
+            className="px-2 py-1 rounded border border-[#d946ef]/45 text-[#d946ef] text-[11px] font-medium hover:bg-[#d946ef]/15 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            ยกเลิก
+          </button>
+        )}
+        {(fulfillment === 'cancelled' || fulfillment === 'shipping') && (
+          <button
+            type="button"
+            onClick={() =>
+              handleUpdateOrderStatus(order.id, {
+                fulfillmentStatus: 'pending',
+                ...(fulfillment === 'cancelled' ? {paymentStatus: 'pending'} : {}),
+                orderStatusText: 'รอดำเนินการ',
+              })
+            }
+            className="px-2 py-1 rounded border border-[#CBD5E1]/30 text-[#CBD5E1] text-[11px] hover:text-white hover:border-[#f0b940]/50 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            ตั้งเป็นรอดำเนินการ
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -731,21 +939,30 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setStatusFilter('paid')}
-              className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                statusFilter === 'paid' ? 'text-[#00e5ff]' : 'text-[#CBD5E1] hover:text-white'
-              }`}
-            >
-              ชำระเงินแล้ว
-            </button>
-            <button
-              type="button"
               onClick={() => setStatusFilter('pending')}
               className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 statusFilter === 'pending' ? 'text-[#f0b940]' : 'text-[#CBD5E1] hover:text-white'
               }`}
             >
-              รอตรวจสอบ
+              รอดำเนินการ
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('shipping')}
+              className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                statusFilter === 'shipping' ? 'text-[#00e5ff]' : 'text-[#CBD5E1] hover:text-white'
+              }`}
+            >
+              กำลังจัดส่ง
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('delivered')}
+              className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                statusFilter === 'delivered' ? 'text-[#10b981]' : 'text-[#CBD5E1] hover:text-white'
+              }`}
+            >
+              จัดส่งสำเร็จ
             </button>
             <a
               href={STORE_IDENTITY.website}
@@ -959,12 +1176,11 @@ export default function App() {
                 {(
                   [
                     {id: 'all', label: `ทั้งหมด (${orders.length})`},
+                    {id: 'pending', label: `รอดำเนินการ (${summary.pendingCount})`},
+                    {id: 'shipping', label: `กำลังจัดส่ง (${summary.shippingCount})`},
+                    {id: 'delivered', label: `จัดส่งสำเร็จ (${summary.deliveredCount})`},
                     {id: 'paid', label: `ชำระเงินแล้ว (${summary.paidCount})`},
-                    {id: 'pending', label: `รอตรวจสอบ (${summary.pendingCount})`},
-                    {
-                      id: 'cancelled',
-                      label: `ยกเลิก (${orders.filter((o) => o.paymentStatus === 'cancelled').length})`,
-                    },
+                    {id: 'cancelled', label: `ยกเลิก (${summary.cancelledCount})`},
                   ] as const
                 ).map((tab) => (
                   <button
@@ -1058,7 +1274,7 @@ export default function App() {
                       <th className="py-3.5 px-4">ข้อมูลลูกค้าและที่อยู่จัดส่ง</th>
                       <th className="py-3.5 px-4">รายการของในคลังที่จัดซื้อ</th>
                       <th className="py-3.5 px-4 text-right">ยอดรวมสุทธิ</th>
-                      <th className="py-3.5 px-4">สถานะการชำระเงิน</th>
+                      <th className="py-3.5 px-4">สถานะออเดอร์</th>
                       <th className="py-3.5 px-5 text-right">ออกเอกสาร</th>
                     </tr>
                   </thead>
@@ -1112,6 +1328,11 @@ export default function App() {
                             <div className="text-[11px] text-[#CBD5E1]/80">
                               {order.shippingMethod}
                             </div>
+                            {order.notes && order.notes !== '-' && (
+                              <div className="text-[11px] text-[#f0b940]/90 bg-[#091522]/60 px-2 py-1 rounded border border-[#f0b940]/20">
+                                หมายเหตุ: {order.notes}
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-4 px-4 align-top min-w-[270px]">
@@ -1125,6 +1346,11 @@ export default function App() {
                                     <div className="text-white/95 font-medium truncate max-w-[230px]">
                                       {item.name}
                                     </div>
+                                    {item.option && (
+                                      <div className="text-[11px] text-[#00e5ff]">
+                                        ตัวเลือก: {item.option}
+                                      </div>
+                                    )}
                                     <div className="text-[11px] font-mono text-[#CBD5E1]/80">
                                       [{item.sku}] · {item.category} · ฿{item.unitPriceTHB.toLocaleString()}
                                     </div>
@@ -1175,22 +1401,27 @@ export default function App() {
                           </td>
 
                           <td className="py-4 px-4 align-top">
-                            <div className="space-y-1.5">
-                              {renderStatus(order.paymentStatus)}
-                              {order.orderStatusText && (
-                                <div className="text-[11px] text-[#CBD5E1]">
-                                  {order.orderStatusText}
-                                </div>
-                              )}
-                              {order.paymentStatus === 'pending' && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleMarkAsPaid(order.id)}
-                                  className="block text-[11px] text-[#00e5ff] hover:underline cursor-pointer"
+                            <div className="space-y-1.5 min-w-[180px]">
+                              {renderOrderStatusBadge(order)}
+                              <div className="text-[11px] text-[#CBD5E1]">
+                                การชำระเงิน:{' '}
+                                <span
+                                  className={
+                                    order.paymentStatus === 'paid'
+                                      ? 'text-[#00e5ff] font-medium'
+                                      : order.paymentStatus === 'cancelled'
+                                        ? 'text-[#d946ef]'
+                                        : 'text-[#f0b940]'
+                                  }
                                 >
-                                  อนุมัติยอดชำระเงิน
-                                </button>
-                              )}
+                                  {order.paymentStatus === 'paid'
+                                    ? 'ชำระเงินแล้ว'
+                                    : order.paymentStatus === 'cancelled'
+                                      ? 'ยกเลิก'
+                                      : 'รอตรวจสอบ'}
+                                </span>
+                              </div>
+                              {renderStatusActions(order)}
                             </div>
                           </td>
 
@@ -1242,10 +1473,14 @@ export default function App() {
                           )}
                         </div>
                         <div className="text-right space-y-1">
-                          {renderStatus(order.paymentStatus)}
-                          {order.orderStatusText && (
-                            <div className="text-[11px] text-[#CBD5E1]">{order.orderStatusText}</div>
-                          )}
+                          {renderOrderStatusBadge(order)}
+                          <div className="text-[11px] text-[#CBD5E1]">
+                            {order.paymentStatus === 'paid'
+                              ? 'ชำระเงินแล้ว'
+                              : order.paymentStatus === 'cancelled'
+                                ? 'ยกเลิก'
+                                : 'รอตรวจสอบยอด'}
+                          </div>
                         </div>
                       </div>
 
@@ -1263,6 +1498,11 @@ export default function App() {
                           <span>{order.shippingAddress}</span>
                         </div>
                         <div className="text-[11px] text-[#CBD5E1]/80">{order.shippingMethod}</div>
+                        {order.notes && order.notes !== '-' && (
+                          <div className="text-[11px] text-[#f0b940]/90 pt-0.5">
+                            หมายเหตุ: {order.notes}
+                          </div>
+                        )}
                       </div>
 
                       <div className="p-3 rounded-lg bg-[#091522] border border-[#f0b940]/20 space-y-1.5 text-xs">
@@ -1276,6 +1516,11 @@ export default function App() {
                           >
                             <div className="min-w-0">
                               <div className="text-white break-words">{item.name}</div>
+                              {item.option && (
+                                <div className="text-[11px] text-[#00e5ff]">
+                                  ตัวเลือก: {item.option}
+                                </div>
+                              )}
                               <div className="text-[11px] font-mono text-[#CBD5E1]/80">
                                 [{item.sku}] · {item.category} · ฿{item.unitPriceTHB.toLocaleString()}
                               </div>
@@ -1321,16 +1566,8 @@ export default function App() {
                           )}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          {order.paymentStatus === 'pending' && (
-                            <button
-                              type="button"
-                              onClick={() => handleMarkAsPaid(order.id)}
-                              className="px-3 py-2 rounded-md border border-[#00e5ff]/50 text-[#00e5ff] text-xs font-semibold cursor-pointer"
-                            >
-                              อนุมัติยอด
-                            </button>
-                          )}
+                        <div className="flex flex-col items-end gap-2">
+                          {renderStatusActions(order)}
                           <button
                             type="button"
                             onClick={() => setSelectedOrderForReceipt(order)}

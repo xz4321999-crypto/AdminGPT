@@ -1,9 +1,11 @@
 export type PaymentStatus = 'paid' | 'pending' | 'cancelled';
+export type FulfillmentStatus = 'pending' | 'shipping' | 'delivered' | 'cancelled';
 
 export interface OrderItem {
   sku: string;
   name: string;
   category: string;
+  option?: string;
   quantity: number;
   unitPriceTHB: number;
 }
@@ -22,6 +24,7 @@ export interface AdminOrder {
   shippingMethod: string;
   paymentMethod: string;
   paymentStatus: PaymentStatus;
+  fulfillmentStatus?: FulfillmentStatus;
   items: OrderItem[];
   discountTHB: number;
   discountLabel?: string;

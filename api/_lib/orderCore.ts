@@ -5,11 +5,13 @@ import path from 'node:path';
 import {createClient, type SupabaseClient} from '@supabase/supabase-js';
 
 export type PaymentStatus = 'paid' | 'pending' | 'cancelled';
+export type FulfillmentStatus = 'pending' | 'shipping' | 'delivered' | 'cancelled';
 
 export interface OrderItem {
   sku: string;
   name: string;
   category: string;
+  option?: string;
   quantity: number;
   unitPriceTHB: number;
 }
@@ -28,6 +30,7 @@ export interface AdminOrder {
   shippingMethod: string;
   paymentMethod: string;
   paymentStatus: PaymentStatus;
+  fulfillmentStatus?: FulfillmentStatus;
   items: OrderItem[];
   discountTHB: number;
   discountLabel?: string;
@@ -71,6 +74,7 @@ interface StoredBridgeAuth {
 }
 
 export const STOREFRONT_ORIGIN = 'https://gg-six-sepia.vercel.app';
+export const ADMIN_ORIGIN = 'https://admingpt-swart.vercel.app';
 export const MAX_PDF_BYTES = 5 * 1024 * 1024;
 export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 
@@ -255,7 +259,7 @@ export function extractConnectionKey(req: IncomingMessage, body?: unknown): stri
 
 export function isAllowedOrigin(origin: string | undefined, hostHeader: string | undefined): boolean {
   if (!origin) return true;
-  if (origin === STOREFRONT_ORIGIN) return true;
+  if (origin === STOREFRONT_ORIGIN || origin === ADMIN_ORIGIN) return true;
   if (process.env.APP_URL && origin === process.env.APP_URL) return true;
   if (origin === 'http://localhost:3000' || origin === 'http://127.0.0.1:3000') return true;
   try {
@@ -298,7 +302,7 @@ export function isSameOriginAdminBrowser(req: IncomingMessage): boolean {
 export function applyCorsHeaders(
   req: VercelRequest,
   res: VercelResponse,
-  allowedMethods = 'GET, POST, OPTIONS',
+  allowedMethods = 'GET, POST, PATCH, OPTIONS',
 ): string | undefined {
   const origin = getHeader(req, 'origin') || undefined;
   const host = getHeader(req, 'host') || undefined;
@@ -306,12 +310,15 @@ export function applyCorsHeaders(
   if (origin && isAllowedOrigin(origin, host)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', allowedMethods);
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Content-Type, x-connection-key, x-webhook-secret, Authorization',
-    );
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
   }
+
+  res.setHeader('Access-Control-Allow-Methods', allowedMethods);
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, x-webhook-secret, x-connection-key, Authorization',
+  );
 
   return origin;
 }
@@ -490,6 +497,7 @@ export function mapSupabaseRowToAdminOrder(row: Record<string, unknown>): AdminO
       if (!name) continue;
       const sku = cleanText(rec.sku ?? rec.code ?? rec.id, 40, 'INV-GEAR');
       const category = cleanText(rec.category ?? rec.type, 80, 'อุปกรณ์เสริมคอมพิวเตอร์');
+      const option = extractItemOption(rec, {});
       const quantity = Math.round(toSafeNumber(rec.quantity ?? rec.qty ?? 1, 1, 999, 1));
       const unitPriceTHB = toSafeNumber(
         rec.unitPriceTHB ?? rec.unitPrice ?? rec.priceTHB ?? rec.price ?? 0,
@@ -497,7 +505,14 @@ export function mapSupabaseRowToAdminOrder(row: Record<string, unknown>): AdminO
         1_000_000,
         0,
       );
-      normalizedItems.push({sku, name, category, quantity, unitPriceTHB});
+      normalizedItems.push({
+        sku,
+        name,
+        category,
+        ...(option ? {option} : {}),
+        quantity,
+        unitPriceTHB,
+      });
     }
   }
 
@@ -526,6 +541,13 @@ export function mapSupabaseRowToAdminOrder(row: Record<string, unknown>): AdminO
   const shippingMethod = normalizeShippingMethod(row.shipping_method ?? row.shippingMethod);
   const paymentMethod = normalizePaymentMethod(row.payment_method ?? row.paymentMethod);
   const paymentStatus = normalizePaymentStatus(row.payment_status ?? row.paymentStatus);
+  const fulfillmentStatus = normalizeFulfillmentStatus(
+    row.fulfillment_status ?? row.fulfillmentStatus ?? row.order_status_text ?? row.orderStatusText,
+    paymentStatus,
+  );
+  const orderStatusText =
+    cleanText(row.order_status_text ?? row.orderStatusText, 100) ||
+    getFulfillmentStatusLabel(fulfillmentStatus);
 
   return {
     id: rawOrderCode,
@@ -537,9 +559,7 @@ export function mapSupabaseRowToAdminOrder(row: Record<string, unknown>): AdminO
     ...(cleanText(row.tracking_code ?? row.trackingCode, 40)
       ? {trackingCode: cleanText(row.tracking_code ?? row.trackingCode, 40)}
       : {}),
-    ...(cleanText(row.order_status_text ?? row.orderStatusText, 100)
-      ? {orderStatusText: cleanText(row.order_status_text ?? row.orderStatusText, 100)}
-      : {}),
+    orderStatusText,
     orderDate: cleanText(row.order_date ?? row.orderDate, 60, dates.orderDate),
     receiptDate: cleanText(row.receipt_date ?? row.receiptDate, 60, dates.receiptDate),
     customerName: cleanText(row.customer_name ?? row.customerName, 140, 'ลูกค้าหน้าร้าน'),
@@ -549,6 +569,7 @@ export function mapSupabaseRowToAdminOrder(row: Record<string, unknown>): AdminO
     shippingMethod,
     paymentMethod,
     paymentStatus,
+    fulfillmentStatus,
     items: normalizedItems,
     discountTHB,
     shippingFeeTHB,
@@ -620,7 +641,8 @@ export async function readOrders(): Promise<AdminOrder[]> {
             ...(localMatch || {}),
             ...sbOrder,
             trackingCode: sbOrder.trackingCode || localMatch?.trackingCode,
-            orderStatusText: sbOrder.orderStatusText || localMatch?.orderStatusText,
+            fulfillmentStatus: localMatch?.fulfillmentStatus || sbOrder.fulfillmentStatus,
+            orderStatusText: localMatch?.orderStatusText || sbOrder.orderStatusText,
             customerContact:
               sbOrder.customerContact !== '-'
                 ? sbOrder.customerContact
@@ -974,12 +996,51 @@ export async function getOrderByCode(orderCode: string): Promise<AdminOrder | nu
   return found ? withPdfFields(found) : null;
 }
 
+export interface OrderStatusUpdateInput {
+  paymentStatus?: PaymentStatus;
+  fulfillmentStatus?: FulfillmentStatus;
+  orderStatusText?: string;
+}
+
 export async function updateOrderStatusInStore(
   orderCode: string,
-  nextStatus: PaymentStatus,
+  updateInput: PaymentStatus | OrderStatusUpdateInput,
 ): Promise<AdminOrder | null> {
   const normalizedCode = cleanText(orderCode, 60).replace(/^#/, '');
   if (!normalizedCode) return null;
+
+  const patch: OrderStatusUpdateInput =
+    typeof updateInput === 'string' ? {paymentStatus: updateInput} : updateInput;
+
+  const localOrders = readLocalOrders();
+  const index = localOrders.findIndex((o) => o.id.replace(/^#/, '') === normalizedCode);
+  const existingOrder = index !== -1 ? localOrders[index] : undefined;
+
+  const nextFulfillmentStatus: FulfillmentStatus | undefined =
+    patch.fulfillmentStatus ??
+    (patch.paymentStatus === 'cancelled'
+      ? 'cancelled'
+      : patch.paymentStatus === 'pending'
+        ? 'pending'
+        : existingOrder?.fulfillmentStatus);
+
+  const nextPaymentStatus: PaymentStatus =
+    patch.paymentStatus ??
+    (nextFulfillmentStatus === 'cancelled'
+      ? 'cancelled'
+      : nextFulfillmentStatus === 'delivered'
+        ? 'paid'
+        : existingOrder?.paymentStatus ?? 'pending');
+
+  const nextStatusText =
+    cleanText(patch.orderStatusText, 100) ||
+    (nextFulfillmentStatus
+      ? getFulfillmentStatusLabel(nextFulfillmentStatus)
+      : nextPaymentStatus === 'paid'
+        ? 'ชำระเงินแล้ว'
+        : nextPaymentStatus === 'cancelled'
+          ? 'ยกเลิก'
+          : 'รอดำเนินการ');
 
   const supabase = getSupabaseAdminClient();
   let updatedFromSupabase: AdminOrder | null = null;
@@ -988,7 +1049,7 @@ export async function updateOrderStatusInStore(
     try {
       const {data, error} = await supabase
         .from('orders')
-        .update({payment_status: nextStatus})
+        .update({payment_status: nextPaymentStatus})
         .eq('order_code', normalizedCode)
         .select('*')
         .maybeSingle();
@@ -1008,21 +1069,27 @@ export async function updateOrderStatusInStore(
     }
   }
 
-  const localOrders = readLocalOrders();
-  const index = localOrders.findIndex((o) => o.id.replace(/^#/, '') === normalizedCode);
   if (index !== -1) {
     localOrders[index] = {
       ...localOrders[index],
       ...(updatedFromSupabase || {}),
-      paymentStatus: nextStatus,
+      paymentStatus: nextPaymentStatus,
+      ...(nextFulfillmentStatus ? {fulfillmentStatus: nextFulfillmentStatus} : {}),
+      orderStatusText: nextStatusText,
     };
     await writeOrders(localOrders);
     return localOrders[index];
   }
 
   if (updatedFromSupabase) {
-    await writeOrders([updatedFromSupabase, ...localOrders]);
-    return updatedFromSupabase;
+    const mergedUpdated: AdminOrder = {
+      ...updatedFromSupabase,
+      paymentStatus: nextPaymentStatus,
+      ...(nextFulfillmentStatus ? {fulfillmentStatus: nextFulfillmentStatus} : {}),
+      orderStatusText: nextStatusText,
+    };
+    await writeOrders([mergedUpdated, ...localOrders]);
+    return mergedUpdated;
   }
 
   return null;
@@ -1067,6 +1134,104 @@ export function normalizePaymentStatus(val: unknown): PaymentStatus {
     return 'paid';
   }
   return 'pending';
+}
+
+export function normalizeFulfillmentStatus(
+  val: unknown,
+  fallbackPayment: PaymentStatus = 'pending',
+): FulfillmentStatus {
+  const s = typeof val === 'string' ? val.trim().toLowerCase() : '';
+  if (
+    s.includes('ยกเลิก') ||
+    s === 'cancelled' ||
+    s === 'canceled' ||
+    s === 'rejected'
+  ) {
+    return 'cancelled';
+  }
+  if (
+    s.includes('จัดส่งสำเร็จ') ||
+    s.includes('ส่งสำเร็จ') ||
+    s.includes('รับสินค้าแล้ว') ||
+    s === 'delivered' ||
+    s === 'completed'
+  ) {
+    return 'delivered';
+  }
+  if (
+    s.includes('กำลังจัดส่ง') ||
+    s.includes('กำลังส่ง') ||
+    s.includes('จัดส่งแล้ว') ||
+    s === 'shipping' ||
+    s === 'shipped' ||
+    s === 'in_transit' ||
+    s === 'dispatched'
+  ) {
+    return 'shipping';
+  }
+  if (s.includes('รอดำเนินการ') || s.includes('รอตรวจสอบ') || s === 'pending') {
+    return 'pending';
+  }
+  if (fallbackPayment === 'cancelled') return 'cancelled';
+  return 'pending';
+}
+
+export function getFulfillmentStatusLabel(status: FulfillmentStatus): string {
+  switch (status) {
+    case 'shipping':
+      return 'กำลังจัดส่ง';
+    case 'delivered':
+      return 'จัดส่งสำเร็จ';
+    case 'cancelled':
+      return 'ยกเลิก';
+    case 'pending':
+    default:
+      return 'รอดำเนินการ';
+  }
+}
+
+function extractItemOption(
+  item: Record<string, unknown>,
+  productObj: Record<string, unknown>,
+): string | undefined {
+  const candidate =
+    item.option ??
+    item.variant ??
+    item.selectedOption ??
+    item.selectedVariant ??
+    item.variantName ??
+    item.color ??
+    item.size ??
+    item.model ??
+    item.options ??
+    productObj.option ??
+    productObj.variant ??
+    productObj.selectedOption;
+
+  if (typeof candidate === 'string') {
+    const cleaned = cleanText(candidate, 120);
+    return cleaned || undefined;
+  }
+  if (Array.isArray(candidate)) {
+    const joined = candidate
+      .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+      .filter(Boolean)
+      .join(' · ');
+    const cleaned = cleanText(joined, 120);
+    return cleaned || undefined;
+  }
+  if (candidate && typeof candidate === 'object') {
+    const parts = Object.entries(candidate as Record<string, unknown>)
+      .map(([k, v]) => {
+        const val = typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '';
+        return val ? `${k}: ${val}` : '';
+      })
+      .filter(Boolean)
+      .join(' · ');
+    const cleaned = cleanText(parts, 120);
+    return cleaned || undefined;
+  }
+  return undefined;
 }
 
 function normalizeShippingMethod(val: unknown): string {
@@ -1122,6 +1287,7 @@ function formatFullName(
       raw.recipient_name ??
       raw.recipient ??
       raw.buyerName ??
+      customerObj.customerName ??
       customerObj.fullName ??
       customerObj.name ??
       shippingObj.fullName ??
@@ -1174,6 +1340,7 @@ function formatAddress(
     raw.address ??
     shippingObj.fullAddress ??
     shippingObj.address ??
+    customerObj.shippingAddress ??
     customerObj.fullAddress ??
     customerObj.address;
 
@@ -1256,6 +1423,14 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     raw.shipping && typeof raw.shipping === 'object'
       ? (raw.shipping as Record<string, unknown>)
       : {};
+  const summaryObj =
+    raw.summary && typeof raw.summary === 'object'
+      ? (raw.summary as Record<string, unknown>)
+      : {};
+  const paymentObj =
+    raw.payment && typeof raw.payment === 'object'
+      ? (raw.payment as Record<string, unknown>)
+      : {};
 
   let customerName = formatFullName(raw, customerObj, shippingObj);
   if (!customerName) return null;
@@ -1326,6 +1501,7 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       80,
       'อุปกรณ์เสริมคอมพิวเตอร์',
     );
+    const option = extractItemOption(item, productObj);
     const quantity = Math.round(
       toSafeNumber(item.quantity ?? item.qty ?? item.amount ?? item.count, 1, 999, 1),
     );
@@ -1352,7 +1528,14 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
           ? Math.round(rawLineTotal / quantity)
           : 0;
 
-    items.push({sku, name, category, quantity, unitPriceTHB});
+    items.push({
+      sku,
+      name,
+      category,
+      ...(option ? {option} : {}),
+      quantity,
+      unitPriceTHB,
+    });
   }
 
   if (items.length === 0) return null;
@@ -1360,7 +1543,7 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
   const now = new Date();
   const seq = Math.floor(1000 + Math.random() * 9000);
   const id = cleanText(
-    raw.order_code ?? raw.orderCode ?? raw.id ?? raw.orderId ?? raw.orderNumber,
+    raw.order_code ?? raw.orderCode ?? raw.orderId ?? raw.id ?? raw.orderNumber,
     40,
     `GP-${seq}`,
   ).replace(/^#/, '');
@@ -1378,30 +1561,31 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     `RCP-${id.replace(/\D/g, '').length >= 4 ? `2026-${id.replace(/\D/g, '').slice(-4)}` : id}`,
   );
 
-  const formattedOrderDate = cleanText(
+  const rawDateCandidate =
+    paymentObj.paidAt ??
     raw.paidAt ??
-      raw.paymentAt ??
-      raw.paymentDateTime ??
-      raw.orderDate ??
-      raw.order_date ??
-      raw.created_at ??
-      raw.createdAt,
-    60,
-    `${now.toLocaleDateString('th-TH', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    })} · ${now.toLocaleTimeString('th-TH', {hour: '2-digit', minute: '2-digit'})}`,
-  );
+    raw.paymentAt ??
+    raw.paymentDateTime ??
+    raw.orderDate ??
+    raw.order_date ??
+    raw.created_at ??
+    raw.createdAt;
+
+  const isIsoDateInput =
+    typeof rawDateCandidate === 'string' &&
+    /^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/.test(rawDateCandidate.trim()) &&
+    !Number.isNaN(Date.parse(rawDateCandidate.trim()));
+
+  const parsedIsoDates = formatIsoDatesForOrder(isIsoDateInput ? rawDateCandidate : undefined);
+
+  const formattedOrderDate = isIsoDateInput
+    ? parsedIsoDates.orderDate
+    : cleanText(rawDateCandidate, 60, parsedIsoDates.orderDate);
 
   const formattedReceiptDate = cleanText(
     raw.receiptDate ?? raw.receipt_date,
     60,
-    now.toLocaleDateString('th-TH', {
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-    }),
+    parsedIsoDates.receiptDate,
   );
 
   let customerPhone = cleanText(
@@ -1412,6 +1596,7 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       raw.mobile ??
       raw.phoneNumber ??
       customerObj.phone ??
+      customerObj.phoneNumber ??
       customerObj.tel ??
       customerObj.mobile ??
       shippingObj.phone ??
@@ -1438,19 +1623,34 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       raw.contact ??
       customerObj.lineId ??
       customerObj.email ??
+      customerObj.contact ??
       shippingObj.email,
     120,
     '-',
   );
   const shippingMethod = normalizeShippingMethod(
-    raw.shipping_method ?? raw.shippingMethod ?? raw.deliveryMethod ?? shippingObj.method,
+    raw.shipping_method ??
+      raw.shippingMethod ??
+      raw.deliveryMethod ??
+      shippingObj.method ??
+      summaryObj.shippingMethod,
   );
   const shippingAddress = formatAddress(raw, customerObj, shippingObj, shippingMethod);
 
   const subtotal = items.reduce((s, i) => s + i.quantity * i.unitPriceTHB, 0);
-  const bundleDiscountVal = toSafeNumber(raw.bundleDiscount, 0, subtotal, 0);
+  const bundleDiscountVal = toSafeNumber(
+    raw.bundleDiscount ?? summaryObj.bundleDiscount,
+    0,
+    subtotal,
+    0,
+  );
   const discountTHB = toSafeNumber(
-    raw.discountTHB ?? raw.discount_thb ?? raw.discount ?? bundleDiscountVal,
+    raw.discountTHB ??
+      raw.discount_thb ??
+      raw.discount ??
+      summaryObj.discountTHB ??
+      summaryObj.discount ??
+      bundleDiscountVal,
     0,
     subtotal,
     0,
@@ -1458,44 +1658,80 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
   const defaultShipping =
     shippingMethod.includes('หน้าร้าน') || subtotal - discountTHB >= 2500 ? 0 : 50;
 
-  const explicitTotalRaw = raw.total_amount ?? raw.totalAmount ?? raw.total;
+  const explicitTotalRaw =
+    raw.total_amount ??
+    raw.totalAmount ??
+    raw.total ??
+    summaryObj.total ??
+    summaryObj.grandTotal ??
+    summaryObj.netTotal ??
+    summaryObj.totalAmount ??
+    summaryObj.amount;
   const hasExplicitTotal =
     explicitTotalRaw !== undefined && explicitTotalRaw !== null && explicitTotalRaw !== '';
   const parsedExplicitTotal = hasExplicitTotal
     ? toSafeNumber(explicitTotalRaw, 0, 10_000_000, subtotal)
     : undefined;
 
-  const shippingFeeTHB =
+  const hasExplicitShippingFee =
     raw.shippingFeeTHB !== undefined ||
     raw.shipping_fee_thb !== undefined ||
-    raw.shippingFee !== undefined
-      ? toSafeNumber(
-          raw.shippingFeeTHB ?? raw.shipping_fee_thb ?? raw.shippingFee,
-          0,
-          10000,
-          defaultShipping,
-        )
-      : parsedExplicitTotal !== undefined && parsedExplicitTotal >= subtotal - discountTHB
-        ? Math.max(0, parsedExplicitTotal - (subtotal - discountTHB))
-        : defaultShipping;
+    raw.shippingFee !== undefined ||
+    summaryObj.shippingFeeTHB !== undefined ||
+    summaryObj.shippingFee !== undefined ||
+    summaryObj.shipping !== undefined;
 
-  const rawStatusSource =
-    raw.payment_status ?? raw.paymentStatus ?? raw.orderStatus ?? raw.status ?? raw.statusText;
+  const shippingFeeTHB = hasExplicitShippingFee
+    ? toSafeNumber(
+        raw.shippingFeeTHB ??
+          raw.shipping_fee_thb ??
+          raw.shippingFee ??
+          summaryObj.shippingFeeTHB ??
+          summaryObj.shippingFee ??
+          summaryObj.shipping,
+        0,
+        10000,
+        defaultShipping,
+      )
+    : parsedExplicitTotal !== undefined && parsedExplicitTotal >= subtotal - discountTHB
+      ? Math.max(0, parsedExplicitTotal - (subtotal - discountTHB))
+      : defaultShipping;
+
+  const rawPaymentStatusSource =
+    raw.payment_status ??
+    raw.paymentStatus ??
+    paymentObj.status ??
+    paymentObj.paymentStatus ??
+    raw.orderStatus ??
+    raw.status ??
+    raw.statusText;
   const paymentStatus =
-    rawStatusSource !== undefined && rawStatusSource !== null && String(rawStatusSource).trim() !== ''
-      ? normalizePaymentStatus(rawStatusSource)
+    rawPaymentStatusSource !== undefined &&
+    rawPaymentStatusSource !== null &&
+    String(rawPaymentStatusSource).trim() !== ''
+      ? normalizePaymentStatus(rawPaymentStatusSource)
       : raw.transferConfirmed === true
         ? 'paid'
         : 'pending';
-  const orderStatusText = cleanText(
-    raw.orderStatusText ??
-      raw.order_status_text ??
-      raw.statusText ??
-      raw.statusLabel ??
-      (typeof raw.status === 'string' && raw.status !== 'active' ? raw.status : '') ??
-      (raw.transferConfirmed === true ? 'จ่ายเงินแล้ว · กำลังตรวจสอบและแพ็กพัสดุ' : ''),
-    100,
+
+  const fulfillmentStatus = normalizeFulfillmentStatus(
+    raw.fulfillmentStatus ??
+      raw.fulfillment_status ??
+      raw.orderStatus ??
+      raw.status ??
+      raw.statusText,
+    paymentStatus,
   );
+
+  const orderStatusText =
+    cleanText(
+      raw.orderStatusText ??
+        raw.order_status_text ??
+        raw.statusText ??
+        raw.statusLabel ??
+        (raw.transferConfirmed === true ? 'จ่ายเงินแล้ว · กำลังตรวจสอบและแพ็กพัสดุ' : ''),
+      100,
+    ) || getFulfillmentStatusLabel(fulfillmentStatus);
 
   const slipUrl = sanitizeSlipUrl(
     raw.slip_url ??
@@ -1503,16 +1739,31 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       raw.paymentSlipDataUrl ??
       raw.slipImage ??
       raw.paymentSlip ??
-      raw.slip,
+      raw.slip ??
+      paymentObj.slipUrl ??
+      paymentObj.slip_url ??
+      paymentObj.slip ??
+      paymentObj.slipImage,
   );
 
+  const rawSourceStore = raw.sourceStore ?? raw.source_store ?? raw.source;
   const source = cleanText(
-    raw.source,
+    rawSourceStore,
     100,
     originHeader?.includes('gg-six-sepia.vercel.app')
       ? 'gg-six-sepia.vercel.app'
       : 'gg-six-sepia.vercel.app',
   );
+
+  const rawPaymentMethodInput =
+    typeof raw.payment === 'string'
+      ? raw.payment
+      : (raw.payment_method ??
+          raw.paymentMethod ??
+          paymentObj.method ??
+          paymentObj.paymentMethod ??
+          paymentObj.type ??
+          paymentObj.channel);
 
   const totalAmount =
     parsedExplicitTotal !== undefined
@@ -1520,15 +1771,20 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       : Math.max(0, subtotal - discountTHB + shippingFeeTHB);
 
   const freeGift = cleanText(raw.freeGiftName, 120);
-  const baseNotes = cleanText(raw.notes, 300) || `รับคำสั่งซื้อจาก ${source}`;
+  const rawNoteText = cleanText(
+    customerObj.note ?? customerObj.notes ?? customerObj.remark ?? raw.notes ?? raw.note,
+    300,
+  );
+  const baseNotes = rawNoteText || `รับคำสั่งซื้อจาก ${source}`;
   const combinedNotes =
     freeGift && !baseNotes.includes(freeGift) ? `${baseNotes} · ของแถม: ${freeGift}` : baseNotes;
 
   const discountLabel =
-    cleanText(raw.discountLabel, 100) ||
+    cleanText(raw.discountLabel ?? summaryObj.discountLabel, 100) ||
     (bundleDiscountVal > 0 ? 'ส่วนลดชุด Bundle 15%' : undefined);
 
-  const rawCreatedCandidate = raw.created_at ?? raw.createdAt;
+  const rawCreatedCandidate =
+    raw.created_at ?? raw.createdAt ?? (isIsoDateInput ? rawDateCandidate : undefined);
   const createdAt =
     typeof rawCreatedCandidate === 'string' &&
     rawCreatedCandidate.trim() &&
@@ -1540,7 +1796,7 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     id,
     receiptNumber,
     ...(trackingCode ? {trackingCode} : {}),
-    ...(orderStatusText ? {orderStatusText} : {}),
+    orderStatusText,
     orderDate: formattedOrderDate,
     receiptDate: formattedReceiptDate,
     customerName,
@@ -1548,8 +1804,9 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     customerContact,
     shippingAddress,
     shippingMethod,
-    paymentMethod: normalizePaymentMethod(raw.payment_method ?? raw.paymentMethod),
+    paymentMethod: normalizePaymentMethod(rawPaymentMethodInput),
     paymentStatus,
+    fulfillmentStatus,
     items,
     discountTHB,
     ...(discountLabel ? {discountLabel} : {}),

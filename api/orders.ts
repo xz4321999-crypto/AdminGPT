@@ -27,7 +27,7 @@ import {
 import {handlePdfImportRequest} from './orders/import-pdf.ts';
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
-  const origin = applyCorsHeaders(req, res, 'GET, POST, OPTIONS');
+  const origin = applyCorsHeaders(req, res, 'GET, POST, PATCH, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
@@ -111,26 +111,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
+    const explicitKeyHeader =
+      getHeader(req, 'x-webhook-secret') ||
+      getHeader(req, 'x-connection-key') ||
+      getHeader(req, 'authorization');
+
     const isSameOriginManualCreate =
       isSameHostOrigin(req) &&
+      !explicitKeyHeader &&
       bodyRecord.source !== 'gg-six-sepia.vercel.app' &&
+      bodyRecord.sourceStore !== 'gg-six-sepia.vercel.app' &&
       bodyRecord.requireConnectionKey !== true;
 
     if (!isSameOriginManualCreate) {
-      if (!isAuthConfigured()) {
-        sendJson(res, 403, {
-          ok: false,
-          error:
-            'ยังไม่ได้ตั้งค่า ADMIN_CONNECTION_KEY บน Environment Variables หรือตั้งค่ารหัสเชื่อมต่อ',
-        });
-        return;
-      }
-
       const providedKey = extractConnectionKey(req, body);
-      if (!verifyConnectionKey(providedKey)) {
+      if (!isAuthConfigured() || !verifyConnectionKey(providedKey)) {
         sendJson(res, 401, {
+          success: false,
           ok: false,
-          error: 'รหัสเชื่อมต่อไม่ถูกต้อง ระบบปฏิเสธการรับคำสั่งซื้อ',
+          error: 'Unauthorized: รหัสเชื่อมต่อหรือ x-webhook-secret ไม่ถูกต้อง',
         });
         return;
       }
@@ -138,8 +137,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     if (!structuredOrder) {
       sendJson(res, 400, {
+        success: false,
         ok: false,
-        error: 'ข้อมูลคำสั่งซื้อไม่ครบถ้วน (ต้องระบุ customer_name และ items อย่างน้อย 1 รายการ)',
+        error: 'ข้อมูลคำสั่งซื้อไม่ครบถ้วน (ต้องระบุ customer และ items อย่างน้อย 1 รายการ)',
       });
       return;
     }
@@ -147,7 +147,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     let finalOrder = structuredOrder;
     if (extractedPdfBase64 || extractedPdfUrl) {
       let pdfBuffer: Buffer | null = null;
-      let pdfName = cleanText(
+      const pdfName = cleanText(
         extractedPdfBase64?.fileName ?? extractedPdfUrl?.fileName,
         120,
         `${structuredOrder.id}.pdf`,
@@ -168,7 +168,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     try {
       await saveOrderToHistory(finalOrder);
-      sendJson(res, 201, {
+      sendJson(res, 200, {
+        success: true,
+        orderId: finalOrder.id,
         ok: true,
         order_code: finalOrder.id,
         order: finalOrder,
@@ -177,7 +179,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'ไม่สามารถบันทึกคำสั่งซื้อลงฐานข้อมูลได้';
-      sendJson(res, 500, {ok: false, error: message});
+      sendJson(res, 500, {success: false, ok: false, error: message});
     }
     return;
   }

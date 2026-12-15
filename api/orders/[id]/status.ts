@@ -1,14 +1,44 @@
 import {
   applyCorsHeaders,
+  cleanText,
   extractConnectionKey,
+  getFulfillmentStatusLabel,
   isSameHostOrigin,
+  normalizeFulfillmentStatus,
   parseRequestBody,
   sendJson,
   updateOrderStatusInStore,
   verifyConnectionKey,
+  type FulfillmentStatus,
+  type PaymentStatus,
   type VercelRequest,
   type VercelResponse,
 } from '../../_lib/orderCore.ts';
+
+function isKnownFulfillmentInput(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  const s = val.trim().toLowerCase();
+  return [
+    'pending',
+    'shipping',
+    'shipped',
+    'in_transit',
+    'dispatched',
+    'delivered',
+    'completed',
+    'cancelled',
+    'canceled',
+    'รอดำเนินการ',
+    'รอตรวจสอบ',
+    'กำลังจัดส่ง',
+    'กำลังส่ง',
+    'จัดส่งแล้ว',
+    'จัดส่งสำเร็จ',
+    'ส่งสำเร็จ',
+    'รับสินค้าแล้ว',
+    'ยกเลิก',
+  ].some((token) => s === token || s.includes(token));
+}
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   applyCorsHeaders(req, res, 'PATCH, OPTIONS');
@@ -43,25 +73,64 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   const rawId = req.query?.id;
   const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
   const targetId = typeof idValue === 'string' ? idValue.trim().slice(0, 60) : '';
-  const nextStatus =
-    body && typeof body === 'object' ? (body as Record<string, unknown>).paymentStatus : undefined;
 
-  if (nextStatus !== 'paid' && nextStatus !== 'pending' && nextStatus !== 'cancelled') {
-    sendJson(res, 400, {ok: false, error: 'สถานะการชำระเงินไม่ถูกต้อง'});
+  const rec = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const rawPaymentStatus = rec.paymentStatus ?? rec.payment_status;
+  const rawFulfillmentInput = rec.fulfillmentStatus ?? rec.fulfillment_status ?? rec.status;
+  const rawStatusText = cleanText(rec.orderStatusText ?? rec.order_status_text, 100);
+
+  let paymentStatus: PaymentStatus | undefined;
+  if (
+    rawPaymentStatus === 'paid' ||
+    rawPaymentStatus === 'pending' ||
+    rawPaymentStatus === 'cancelled'
+  ) {
+    paymentStatus = rawPaymentStatus;
+  } else if (
+    typeof rec.status === 'string' &&
+    (rec.status.trim().toLowerCase() === 'paid' || rec.status.includes('ชำระเงินแล้ว'))
+  ) {
+    paymentStatus = 'paid';
+  }
+
+  let fulfillmentStatus: FulfillmentStatus | undefined;
+  if (isKnownFulfillmentInput(rawFulfillmentInput)) {
+    fulfillmentStatus = normalizeFulfillmentStatus(rawFulfillmentInput);
+  }
+
+  if (!paymentStatus && !fulfillmentStatus) {
+    sendJson(res, 400, {
+      ok: false,
+      error: 'สถานะคำสั่งซื้อไม่ถูกต้อง (รองรับ pending, shipping, delivered, cancelled, paid)',
+    });
     return;
   }
 
+  const orderStatusText =
+    rawStatusText ||
+    (fulfillmentStatus ? getFulfillmentStatusLabel(fulfillmentStatus) : undefined);
+
   try {
-    const updatedOrder = await updateOrderStatusInStore(targetId, nextStatus);
+    const updatedOrder = await updateOrderStatusInStore(targetId, {
+      ...(paymentStatus ? {paymentStatus} : {}),
+      ...(fulfillmentStatus ? {fulfillmentStatus} : {}),
+      ...(orderStatusText ? {orderStatusText} : {}),
+    });
     if (!updatedOrder) {
       sendJson(res, 404, {ok: false, error: 'ไม่พบคำสั่งซื้อที่ระบุ'});
       return;
     }
 
-    sendJson(res, 200, {ok: true, order_code: updatedOrder.id, order: updatedOrder});
+    sendJson(res, 200, {
+      success: true,
+      ok: true,
+      orderId: updatedOrder.id,
+      order_code: updatedOrder.id,
+      order: updatedOrder,
+    });
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : 'ไม่สามารถอัปเดตสถานะการชำระเงินได้';
+      err instanceof Error ? err.message : 'ไม่สามารถอัปเดตสถานะคำสั่งซื้อได้';
     sendJson(res, 500, {ok: false, error: message});
   }
 }

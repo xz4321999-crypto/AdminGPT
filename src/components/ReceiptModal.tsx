@@ -492,6 +492,9 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
                               ? 'รอตรวจสอบการชำระเงิน'
                               : 'ยกเลิกคำสั่งซื้อ'}
                         </span>
+                        {order.orderStatusText && (
+                          <span className="text-[#475569]"> · {order.orderStatusText}</span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -548,6 +551,11 @@ export function ReceiptModal({order, onClose, onMarkAsPaid}: ReceiptModalProps) 
                           </td>
                           <td className="py-3 px-3">
                             <div className="font-semibold text-[#0f172a]">{item.name}</div>
+                            {item.option && (
+                              <div className="text-[11px] text-[#334155]">
+                                ตัวเลือก: {item.option}
+                              </div>
+                            )}
                             <div className="text-[11px] text-[#64748b] font-mono">
                               SKU: {item.sku} · {item.category}
                             </div>
