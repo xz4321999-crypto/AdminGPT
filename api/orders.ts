@@ -1,17 +1,23 @@
 import {
+  MAX_PDF_BYTES,
   MAX_REQUEST_BYTES,
   applyCorsHeaders,
+  cleanText,
+  decodeBase64Pdf,
   extractBase64PdfFromObject,
   extractConnectionKey,
   extractPdfUrlFromObject,
+  fetchAllowlistedPdfUrl,
   getHeader,
   isAuthConfigured,
+  isPdfBuffer,
   isSameHostOrigin,
   isSameOriginAdminBrowser,
   isSupabaseConfigured,
   normalizeIncomingOrder,
   parseRequestBody,
   readOrders,
+  saveOrderPdf,
   saveOrderToHistory,
   sendJson,
   verifyConnectionKey,
@@ -74,7 +80,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   if (req.method === 'POST') {
     const contentType = getHeader(req, 'content-type').toLowerCase();
 
-    // Direct PDF uploads (application/pdf or multipart/form-data)
+    // Direct binary/multipart PDF uploads (application/pdf or multipart/form-data)
     if (contentType.includes('application/pdf') || contentType.includes('multipart/form-data')) {
       await handlePdfImportRequest(req, res);
       return;
@@ -95,8 +101,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const bodyRecord =
       body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
 
-    // Auto-detect JSON payload carrying a PDF file (base64 or allowlisted pdfUrl)
-    if (extractBase64PdfFromObject(bodyRecord) || extractPdfUrlFromObject(bodyRecord)) {
+    const extractedPdfBase64 = extractBase64PdfFromObject(bodyRecord);
+    const extractedPdfUrl = extractedPdfBase64 ? null : extractPdfUrlFromObject(bodyRecord);
+    const structuredOrder = normalizeIncomingOrder(body, origin);
+
+    // If payload only carries a PDF without structured order fields, extract via Gemini
+    if (!structuredOrder && (extractedPdfBase64 || extractedPdfUrl)) {
       await handlePdfImportRequest(req, res, body);
       return;
     }
@@ -126,8 +136,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       }
     }
 
-    const order = normalizeIncomingOrder(body, origin);
-    if (!order) {
+    if (!structuredOrder) {
       sendJson(res, 400, {
         ok: false,
         error: 'ข้อมูลคำสั่งซื้อไม่ครบถ้วน (ต้องระบุ customer_name และ items อย่างน้อย 1 รายการ)',
@@ -135,12 +144,34 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
+    let finalOrder = structuredOrder;
+    if (extractedPdfBase64 || extractedPdfUrl) {
+      let pdfBuffer: Buffer | null = null;
+      let pdfName = cleanText(
+        extractedPdfBase64?.fileName ?? extractedPdfUrl?.fileName,
+        120,
+        `${structuredOrder.id}.pdf`,
+      );
+      if (extractedPdfBase64) {
+        pdfBuffer = decodeBase64Pdf(extractedPdfBase64.base64);
+      } else if (extractedPdfUrl) {
+        pdfBuffer = await fetchAllowlistedPdfUrl(extractedPdfUrl.url);
+      }
+      if (pdfBuffer && pdfBuffer.length <= MAX_PDF_BYTES && isPdfBuffer(pdfBuffer)) {
+        const pdfMeta = await saveOrderPdf(structuredOrder.id, pdfBuffer, pdfName);
+        finalOrder = {
+          ...structuredOrder,
+          ...pdfMeta,
+        };
+      }
+    }
+
     try {
-      await saveOrderToHistory(order);
+      await saveOrderToHistory(finalOrder);
       sendJson(res, 201, {
         ok: true,
-        order_code: order.id,
-        order,
+        order_code: finalOrder.id,
+        order: finalOrder,
         storage: isSupabaseConfigured() ? 'supabase' : 'local',
       });
     } catch (err) {

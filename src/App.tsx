@@ -60,6 +60,20 @@ function saveOrderHistory(list: AdminOrder[]): void {
   }
 }
 
+function sortOrdersNewestFirst(list: AdminOrder[]): AdminOrder[] {
+  return [...list]
+    .map((order, idx) => ({
+      order,
+      idx,
+      ts: order.createdAt && !Number.isNaN(Date.parse(order.createdAt)) ? Date.parse(order.createdAt) : 0,
+    }))
+    .sort((a, b) => {
+      if (b.ts !== a.ts) return b.ts - a.ts;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.order);
+}
+
 function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): AdminOrder[] {
   const byId = new Map<string, AdminOrder>();
   for (const order of existing) {
@@ -89,7 +103,7 @@ function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): Admi
     const merged = byId.get(order.id);
     if (merged) result.push(merged);
   }
-  return result;
+  return sortOrdersNewestFirst(result);
 }
 
 function isSafeSlipUrl(url?: string): boolean {
@@ -465,11 +479,11 @@ export default function App() {
       };
 
       const pdfStr =
-        pickStr(msg, ['pdfBase64', 'fileBase64', 'pdfData', 'pdf']) ||
-        pickStr(nestedRecord, ['pdfBase64', 'fileBase64', 'pdfData', 'pdf']);
+        pickStr(msg, ['pdfBase64', 'receiptPdfBase64', 'receipt_pdf_base64', 'fileBase64', 'pdfData', 'pdf']) ||
+        pickStr(nestedRecord, ['pdfBase64', 'receiptPdfBase64', 'receipt_pdf_base64', 'fileBase64', 'pdfData', 'pdf']);
       const pdfUrlStr =
-        pickStr(msg, ['pdfUrl', 'pdf_url', 'fileUrl', 'file_url']) ||
-        pickStr(nestedRecord, ['pdfUrl', 'pdf_url', 'fileUrl', 'file_url']);
+        pickStr(msg, ['pdfUrl', 'pdf_url', 'receiptPdfUrl', 'fileUrl', 'file_url']) ||
+        pickStr(nestedRecord, ['pdfUrl', 'pdf_url', 'receiptPdfUrl', 'fileUrl', 'file_url']);
       const pdfBlob =
         msg.file instanceof Blob
           ? msg.file
@@ -483,11 +497,26 @@ export default function App() {
             ? (nestedRecord.pdfBytes as ArrayBuffer)
             : undefined;
       const pdfFileName =
-        pickStr(msg, ['fileName', 'filename', 'pdfFileName']) ||
-        pickStr(nestedRecord, ['fileName', 'filename', 'pdfFileName']) ||
+        pickStr(msg, ['receiptPdfFileName', 'fileName', 'filename', 'pdfFileName']) ||
+        pickStr(nestedRecord, ['receiptPdfFileName', 'fileName', 'filename', 'pdfFileName']) ||
         'storefront-order.pdf';
 
-      if (msg.type === 'GEARPRO_ORDER_PDF' || pdfStr || pdfUrlStr || pdfBlob || pdfBuffer) {
+      const orderCandidate = nestedRecord || msg;
+      const hasStructuredOrder = Boolean(
+        orderCandidate &&
+          (orderCandidate.customerName ||
+            orderCandidate.customer_name ||
+            orderCandidate.fullName ||
+            orderCandidate.firstName) &&
+          (Array.isArray(orderCandidate.items) ||
+            Array.isArray(orderCandidate.cart) ||
+            Array.isArray(orderCandidate.orderItems)),
+      );
+
+      if (
+        !hasStructuredOrder &&
+        (msg.type === 'GEARPRO_ORDER_PDF' || pdfStr || pdfUrlStr || pdfBlob || pdfBuffer)
+      ) {
         void ingestPdfOrder({
           pdfBase64: pdfStr,
           pdfUrl: pdfUrlStr,
@@ -500,7 +529,16 @@ export default function App() {
         return;
       }
 
-      const payload = msg.type === 'GEARPRO_ORDER' && msg.order ? msg.order : msg;
+      const payload =
+        msg.type === 'GEARPRO_ORDER' && msg.order
+          ? {
+              ...(typeof msg.order === 'object' && msg.order !== null
+                ? (msg.order as Record<string, unknown>)
+                : {}),
+              ...(pdfStr ? {receiptPdfBase64: pdfStr, receiptPdfFileName: pdfFileName} : {}),
+              ...(pdfUrlStr ? {pdfUrl: pdfUrlStr, receiptPdfFileName: pdfFileName} : {}),
+            }
+          : msg;
       const payloadKey =
         msgKey ||
         (typeof (payload as Record<string, unknown>)?.connectionKey === 'string'
@@ -574,7 +612,7 @@ export default function App() {
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return orders.filter((order) => {
+    const matched = orders.filter((order) => {
       if (statusFilter !== 'all' && order.paymentStatus !== statusFilter) return false;
       if (sourceFilter === 'web' && order.source !== 'gg-six-sepia.vercel.app') return false;
       if (!q) return true;
@@ -592,6 +630,7 @@ export default function App() {
         itemMatch
       );
     });
+    return sortOrdersNewestFirst(matched);
   }, [orders, searchQuery, statusFilter, sourceFilter]);
 
   const handleMarkAsPaid = async (orderId: string) => {
@@ -688,7 +727,7 @@ export default function App() {
                 statusFilter === 'all' ? 'text-[#f0b940]' : 'text-[#CBD5E1] hover:text-white'
               }`}
             >
-              รายการคำสั่งซื้อ
+              ประวัติการสั่งซื้อ
             </button>
             <button
               type="button"
@@ -892,6 +931,17 @@ export default function App() {
           }`}
         >
           <div className="h-[2px] w-full rgb-hairline-top opacity-90" />
+          <div className="px-5 pt-5 pb-3 border-b border-[#f0b940]/15 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-white">ประวัติการสั่งซื้อ</h2>
+              <p className="text-xs text-[#CBD5E1]">
+                เก็บและจัดเรียงคำสั่งซื้อจากหน้าร้าน gg-six-sepia.vercel.app และคำสั่งซื้อทั้งหมดตามเวลาล่าสุด
+              </p>
+            </div>
+            <span className="text-xs font-mono text-[#00e5ff]">
+              แสดง {filteredOrders.length} จาก {orders.length} รายการ
+            </span>
+          </div>
           <div className="p-5 border-b border-[#f0b940]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 text-[#CBD5E1] absolute left-3.5 top-1/2 -translate-y-1/2" />

@@ -371,6 +371,20 @@ function writeLocalOrders(orders: AdminOrder[]): void {
   }
 }
 
+export function sortOrdersNewestFirst(orders: AdminOrder[]): AdminOrder[] {
+  return [...orders]
+    .map((order, idx) => ({
+      order,
+      idx,
+      ts: order.createdAt && !Number.isNaN(Date.parse(order.createdAt)) ? Date.parse(order.createdAt) : 0,
+    }))
+    .sort((a, b) => {
+      if (b.ts !== a.ts) return b.ts - a.ts;
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.order);
+}
+
 function mergeOrderLists(primary: AdminOrder[], secondary: AdminOrder[]): AdminOrder[] {
   const map = new Map<string, AdminOrder>();
   for (const order of secondary) {
@@ -380,7 +394,17 @@ function mergeOrderLists(primary: AdminOrder[], secondary: AdminOrder[]): AdminO
   }
   for (const order of primary) {
     if (order && typeof order.id === 'string') {
-      map.set(order.id, order);
+      const prev = map.get(order.id);
+      map.set(order.id, {
+        ...(prev || {}),
+        ...order,
+        hasPdf: Boolean(
+          order.hasPdf || prev?.hasPdf || order.pdfUrl || prev?.pdfUrl || prev?.pdfDataUrl,
+        ),
+        pdfUrl: order.pdfUrl || prev?.pdfUrl,
+        pdfFileName: order.pdfFileName || prev?.pdfFileName,
+        pdfDataUrl: order.pdfDataUrl || prev?.pdfDataUrl,
+      });
     }
   }
   const seen = new Set<string>();
@@ -391,7 +415,7 @@ function mergeOrderLists(primary: AdminOrder[], secondary: AdminOrder[]): AdminO
     const latest = map.get(order.id);
     if (latest) merged.push(latest);
   }
-  return merged;
+  return sortOrdersNewestFirst(merged);
 }
 
 export function computeOrderTotal(order: AdminOrder): number {
@@ -628,18 +652,20 @@ export async function readOrders(): Promise<AdminOrder[]> {
 
   const storedPdfKeys = await listStoredPdfKeys();
   const hydrateLocalPdf = (orders: AdminOrder[]): AdminOrder[] =>
-    orders.map((order) => {
-      const hasStoredPdf =
-        storedPdfKeys.has(safePdfStorageKey(order.id)) ||
-        Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
-      if (!hasStoredPdf) return order;
-      return {
-        ...order,
-        hasPdf: true,
-        pdfUrl: order.pdfUrl || buildOrderPdfApiUrl(order.id),
-        pdfFileName: order.pdfFileName || `${order.id}.pdf`,
-      };
-    });
+    sortOrdersNewestFirst(
+      orders.map((order) => {
+        const hasStoredPdf =
+          storedPdfKeys.has(safePdfStorageKey(order.id)) ||
+          Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
+        if (!hasStoredPdf) return order;
+        return {
+          ...order,
+          hasPdf: true,
+          pdfUrl: order.pdfUrl || buildOrderPdfApiUrl(order.id),
+          pdfFileName: order.pdfFileName || `${order.id}.pdf`,
+        };
+      }),
+    );
 
   const kv = getKvConfig();
   if (!kv) return hydrateLocalPdf(localOrders);
@@ -744,7 +770,7 @@ export async function saveOrderToHistory(order: AdminOrder): Promise<AdminOrder[
 
   const existingLocal = readLocalOrders();
   const deduped = existingLocal.filter((o) => o.id !== persistedOrder.id);
-  const updatedLocal = [persistedOrder, ...deduped];
+  const updatedLocal = sortOrdersNewestFirst([persistedOrder, ...deduped]);
   await writeOrders(updatedLocal);
   return updatedLocal;
 }
@@ -1055,6 +1081,9 @@ function normalizeShippingMethod(val: unknown): string {
   ) {
     return 'รับสินค้าที่หน้าร้าน (วิทยาลัยอาชีวศึกษาเอเซีย)';
   }
+  if (lower === 'shipping' || lower === 'delivery') {
+    return 'จัดส่งพัสดุ (Flash / Kerry · ตัดรอบ 15:00 น.)';
+  }
   return s;
 }
 
@@ -1062,7 +1091,17 @@ function normalizePaymentMethod(val: unknown): string {
   const s = cleanText(val, 100);
   if (!s) return 'PromptPay QR Code';
   const lower = s.toLowerCase();
-  if (lower.includes('กสิกร') || lower.includes('kbank')) return 'โอนผ่านธนาคารกสิกรไทย';
+  if (lower === 'promptpay' || lower.includes('promptpay') || lower.includes('พร้อมเพย์')) {
+    return 'PromptPay QR Code';
+  }
+  if (
+    lower === 'bank' ||
+    lower === 'transfer' ||
+    lower.includes('กสิกร') ||
+    lower.includes('kbank')
+  ) {
+    return 'โอนผ่านธนาคารกสิกรไทย';
+  }
   if (lower.includes('ไทยพาณิชย์') || lower.includes('scb')) return 'โอนผ่านธนาคารไทยพาณิชย์';
   if (lower.includes('สด') || lower === 'cash') return 'ชำระเงินสดหน้าร้าน';
   return s;
@@ -1185,9 +1224,30 @@ function formatAddress(
     : '-';
 }
 
-export function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrder | null {
+function unwrapIncomingOrderPayload(body: unknown): Record<string, unknown> | null {
   if (!body || typeof body !== 'object') return null;
-  const raw = body as Record<string, unknown>;
+  const outer = body as Record<string, unknown>;
+  const nested =
+    outer.order && typeof outer.order === 'object'
+      ? (outer.order as Record<string, unknown>)
+      : outer.data && typeof outer.data === 'object'
+        ? (outer.data as Record<string, unknown>)
+        : outer.payload && typeof outer.payload === 'object'
+          ? (outer.payload as Record<string, unknown>)
+          : null;
+
+  if (!nested) return outer;
+
+  return {
+    ...outer,
+    ...nested,
+    ...(typeof outer.source === 'string' && !nested.source ? {source: outer.source} : {}),
+  };
+}
+
+export function normalizeIncomingOrder(body: unknown, originHeader?: string): AdminOrder | null {
+  const raw = unwrapIncomingOrderPayload(body);
+  if (!raw) return null;
   const customerObj =
     raw.customer && typeof raw.customer === 'object'
       ? (raw.customer as Record<string, unknown>)
@@ -1205,8 +1265,10 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     raw.cart ??
     raw.cartItems ??
     raw.orderItems ??
+    raw.order_items ??
     raw.products ??
     raw.lineItems ??
+    raw.line_items ??
     raw.inventoryItems ??
     raw.inventory;
 
@@ -1231,7 +1293,13 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
           ? (item.inventory as Record<string, unknown>)
           : {};
     const name = cleanText(
-      item.name ?? item.productName ?? item.product_name ?? item.title ?? item.itemName ?? productObj.name ?? productObj.title,
+      item.name ??
+        item.productName ??
+        item.product_name ??
+        item.title ??
+        item.itemName ??
+        productObj.name ??
+        productObj.title,
       160,
     );
     if (!name) continue;
@@ -1248,7 +1316,13 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       'INV-GEAR',
     );
     const category = cleanText(
-      item.category ?? item.type ?? productObj.category,
+      item.category ??
+        item.categoryLabelTh ??
+        item.categoryLabelEn ??
+        item.type ??
+        productObj.categoryLabelTh ??
+        productObj.category ??
+        productObj.categoryLabelEn,
       80,
       'อุปกรณ์เสริมคอมพิวเตอร์',
     );
@@ -1265,7 +1339,12 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
       productObj.unitPriceTHB ??
       productObj.priceTHB ??
       productObj.price;
-    const rawLineTotal = toSafeNumber(item.totalPrice ?? item.total_price ?? item.subtotal, 0, 10_000_000, 0);
+    const rawLineTotal = toSafeNumber(
+      item.totalPrice ?? item.total_price ?? item.subtotal,
+      0,
+      10_000_000,
+      0,
+    );
     const unitPriceTHB =
       rawUnitPrice !== undefined
         ? toSafeNumber(rawUnitPrice, 0, 1_000_000, 0)
@@ -1286,17 +1365,27 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     `GP-${seq}`,
   ).replace(/^#/, '');
   const trackingCode = cleanText(
-    raw.tracking_code ?? raw.trackingCode ?? raw.trackingNumber ?? raw.trackingId ?? shippingObj.trackingCode,
+    raw.tracking_code ??
+      raw.trackingCode ??
+      raw.trackingNumber ??
+      raw.trackingId ??
+      shippingObj.trackingCode,
     40,
   );
   const receiptNumber = cleanText(
     raw.receipt_number ?? raw.receiptNumber,
     40,
-    `RCP-2026-${id.replace(/\D/g, '').slice(-4) || seq}`,
+    `RCP-${id.replace(/\D/g, '').length >= 4 ? `2026-${id.replace(/\D/g, '').slice(-4)}` : id}`,
   );
 
   const formattedOrderDate = cleanText(
-    raw.paidAt ?? raw.paymentAt ?? raw.paymentDateTime ?? raw.orderDate ?? raw.order_date ?? raw.created_at ?? raw.createdAt,
+    raw.paidAt ??
+      raw.paymentAt ??
+      raw.paymentDateTime ??
+      raw.orderDate ??
+      raw.order_date ??
+      raw.created_at ??
+      raw.createdAt,
     60,
     `${now.toLocaleDateString('th-TH', {
       day: '2-digit',
@@ -1359,18 +1448,27 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
   const shippingAddress = formatAddress(raw, customerObj, shippingObj, shippingMethod);
 
   const subtotal = items.reduce((s, i) => s + i.quantity * i.unitPriceTHB, 0);
-  const discountTHB = toSafeNumber(raw.discountTHB ?? raw.discount_thb ?? raw.discount, 0, subtotal, 0);
+  const bundleDiscountVal = toSafeNumber(raw.bundleDiscount, 0, subtotal, 0);
+  const discountTHB = toSafeNumber(
+    raw.discountTHB ?? raw.discount_thb ?? raw.discount ?? bundleDiscountVal,
+    0,
+    subtotal,
+    0,
+  );
   const defaultShipping =
     shippingMethod.includes('หน้าร้าน') || subtotal - discountTHB >= 2500 ? 0 : 50;
 
   const explicitTotalRaw = raw.total_amount ?? raw.totalAmount ?? raw.total;
-  const hasExplicitTotal = explicitTotalRaw !== undefined && explicitTotalRaw !== null && explicitTotalRaw !== '';
+  const hasExplicitTotal =
+    explicitTotalRaw !== undefined && explicitTotalRaw !== null && explicitTotalRaw !== '';
   const parsedExplicitTotal = hasExplicitTotal
     ? toSafeNumber(explicitTotalRaw, 0, 10_000_000, subtotal)
     : undefined;
 
   const shippingFeeTHB =
-    raw.shippingFeeTHB !== undefined || raw.shipping_fee_thb !== undefined || raw.shippingFee !== undefined
+    raw.shippingFeeTHB !== undefined ||
+    raw.shipping_fee_thb !== undefined ||
+    raw.shippingFee !== undefined
       ? toSafeNumber(
           raw.shippingFeeTHB ?? raw.shipping_fee_thb ?? raw.shippingFee,
           0,
@@ -1383,18 +1481,29 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
 
   const rawStatusSource =
     raw.payment_status ?? raw.paymentStatus ?? raw.orderStatus ?? raw.status ?? raw.statusText;
-  const paymentStatus = normalizePaymentStatus(rawStatusSource);
+  const paymentStatus =
+    rawStatusSource !== undefined && rawStatusSource !== null && String(rawStatusSource).trim() !== ''
+      ? normalizePaymentStatus(rawStatusSource)
+      : raw.transferConfirmed === true
+        ? 'paid'
+        : 'pending';
   const orderStatusText = cleanText(
     raw.orderStatusText ??
       raw.order_status_text ??
       raw.statusText ??
       raw.statusLabel ??
-      (typeof raw.status === 'string' ? raw.status : ''),
+      (typeof raw.status === 'string' && raw.status !== 'active' ? raw.status : '') ??
+      (raw.transferConfirmed === true ? 'จ่ายเงินแล้ว · กำลังตรวจสอบและแพ็กพัสดุ' : ''),
     100,
   );
 
   const slipUrl = sanitizeSlipUrl(
-    raw.slip_url ?? raw.slipUrl ?? raw.slipImage ?? raw.paymentSlip ?? raw.slip,
+    raw.slip_url ??
+      raw.slipUrl ??
+      raw.paymentSlipDataUrl ??
+      raw.slipImage ??
+      raw.paymentSlip ??
+      raw.slip,
   );
 
   const source = cleanText(
@@ -1409,6 +1518,23 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     parsedExplicitTotal !== undefined
       ? parsedExplicitTotal
       : Math.max(0, subtotal - discountTHB + shippingFeeTHB);
+
+  const freeGift = cleanText(raw.freeGiftName, 120);
+  const baseNotes = cleanText(raw.notes, 300) || `รับคำสั่งซื้อจาก ${source}`;
+  const combinedNotes =
+    freeGift && !baseNotes.includes(freeGift) ? `${baseNotes} · ของแถม: ${freeGift}` : baseNotes;
+
+  const discountLabel =
+    cleanText(raw.discountLabel, 100) ||
+    (bundleDiscountVal > 0 ? 'ส่วนลดชุด Bundle 15%' : undefined);
+
+  const rawCreatedCandidate = raw.created_at ?? raw.createdAt;
+  const createdAt =
+    typeof rawCreatedCandidate === 'string' &&
+    rawCreatedCandidate.trim() &&
+    !Number.isNaN(Date.parse(rawCreatedCandidate))
+      ? new Date(rawCreatedCandidate.trim()).toISOString()
+      : now.toISOString();
 
   return {
     id,
@@ -1426,17 +1552,12 @@ export function normalizeIncomingOrder(body: unknown, originHeader?: string): Ad
     paymentStatus,
     items,
     discountTHB,
-    discountLabel: cleanText(raw.discountLabel, 100) || undefined,
+    ...(discountLabel ? {discountLabel} : {}),
     shippingFeeTHB,
     ...(slipUrl ? {slipUrl} : {}),
     totalAmount,
-    createdAt:
-      typeof raw.created_at === 'string' && raw.created_at.trim()
-        ? raw.created_at.trim()
-        : typeof raw.createdAt === 'string' && raw.createdAt.trim()
-          ? raw.createdAt.trim()
-          : now.toISOString(),
-    notes: cleanText(raw.notes, 300) || `รับคำสั่งซื้อจาก ${source}`,
+    createdAt,
+    notes: combinedNotes.slice(0, 300),
     source,
   };
 }
@@ -1585,9 +1706,23 @@ export function extractBase64PdfFromObject(obj: Record<string, unknown>): {
   base64: string;
   fileName?: string;
 } | null {
+  const pickPdfFileName = (rec: Record<string, unknown>): string | undefined => {
+    const candidate =
+      rec.receiptPdfFileName ??
+      rec.receipt_pdf_file_name ??
+      rec.fileName ??
+      rec.filename ??
+      rec.pdfFileName;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : undefined;
+  };
+
   const candidates: unknown[] = [
     obj.pdfBase64,
+    obj.receiptPdfBase64,
+    obj.receipt_pdf_base64,
+    obj.pdf_base64,
     obj.pdfData,
+    obj.receiptPdfData,
     obj.fileBase64,
     obj.fileData,
     obj.documentBase64,
@@ -1599,25 +1734,30 @@ export function extractBase64PdfFromObject(obj: Record<string, unknown>): {
     if (typeof candidate === 'string' && candidate.trim().length > 0) {
       return {
         base64: candidate,
-        fileName: typeof obj.fileName === 'string' ? obj.fileName : undefined,
+        fileName: pickPdfFileName(obj),
       };
     }
   }
 
-  const nestedCandidates = [obj.file, obj.document, obj.attachment];
+  const nestedCandidates = [obj.file, obj.document, obj.attachment, obj.order, obj.data, obj.payload];
   for (const nested of nestedCandidates) {
     if (nested && typeof nested === 'object') {
       const rec = nested as Record<string, unknown>;
-      const dataStr = rec.base64 ?? rec.data ?? rec.content ?? rec.dataUrl;
+      const dataStr =
+        rec.base64 ??
+        rec.data ??
+        rec.content ??
+        rec.dataUrl ??
+        rec.pdfBase64 ??
+        rec.receiptPdfBase64 ??
+        rec.pdf;
       if (typeof dataStr === 'string' && dataStr.trim().length > 0) {
         return {
           base64: dataStr,
           fileName:
             typeof rec.name === 'string'
               ? rec.name
-              : typeof rec.fileName === 'string'
-                ? rec.fileName
-                : undefined,
+              : pickPdfFileName(rec) || pickPdfFileName(obj),
         };
       }
     }
@@ -1642,8 +1782,20 @@ export function extractPdfUrlFromObject(obj: Record<string, unknown>): {
     if (typeof candidate === 'string' && /^https:\/\//i.test(candidate.trim())) {
       return {
         url: candidate.trim(),
-        fileName: typeof obj.fileName === 'string' ? obj.fileName : undefined,
+        fileName:
+          typeof obj.receiptPdfFileName === 'string'
+            ? obj.receiptPdfFileName
+            : typeof obj.fileName === 'string'
+              ? obj.fileName
+              : undefined,
       };
+    }
+  }
+
+  for (const nested of [obj.order, obj.data, obj.payload]) {
+    if (nested && typeof nested === 'object') {
+      const found = extractPdfUrlFromObject(nested as Record<string, unknown>);
+      if (found) return found;
     }
   }
   return null;
