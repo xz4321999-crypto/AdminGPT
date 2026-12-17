@@ -44,6 +44,7 @@ export interface AdminOrder {
   hasPdf?: boolean;
   totalAmount?: number;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export const STORE_PUBLIC_IDENTITY = {
@@ -576,6 +577,11 @@ export function mapSupabaseRowToAdminOrder(row: Record<string, unknown>): AdminO
     ...(slipUrl ? {slipUrl} : {}),
     totalAmount: explicitTotal,
     createdAt: dates.createdAt,
+    ...(typeof row.updated_at === 'string' && row.updated_at.trim()
+      ? {updatedAt: row.updated_at.trim()}
+      : typeof row.updatedAt === 'string' && row.updatedAt.trim()
+        ? {updatedAt: row.updatedAt.trim()}
+        : {}),
     notes: cleanText(row.notes, 300) || 'รับคำสั่งซื้อจาก gg-six-sepia.vercel.app',
     source: cleanText(row.source, 100, 'gg-six-sepia.vercel.app'),
   };
@@ -643,6 +649,7 @@ export async function readOrders(): Promise<AdminOrder[]> {
             trackingCode: sbOrder.trackingCode || localMatch?.trackingCode,
             fulfillmentStatus: localMatch?.fulfillmentStatus || sbOrder.fulfillmentStatus,
             orderStatusText: localMatch?.orderStatusText || sbOrder.orderStatusText,
+            updatedAt: sbOrder.updatedAt || localMatch?.updatedAt,
             customerContact:
               sbOrder.customerContact !== '-'
                 ? sbOrder.customerContact
@@ -1000,6 +1007,95 @@ export interface OrderStatusUpdateInput {
   paymentStatus?: PaymentStatus;
   fulfillmentStatus?: FulfillmentStatus;
   orderStatusText?: string;
+  updatedAt?: string;
+}
+
+export interface StorefrontWebhookResult {
+  configured: boolean;
+  sent: boolean;
+  targetUrl?: string;
+  httpStatus?: number;
+  error?: string;
+}
+
+export async function notifyStorefrontStatusWebhook(payload: {
+  order_id: string;
+  status: string;
+  status_label: string;
+  payment_status: PaymentStatus;
+  fulfillment_status?: FulfillmentStatus;
+  updated_at: string;
+}): Promise<StorefrontWebhookResult> {
+  const rawUrl = (
+    process.env.STOREFRONT_STATUS_WEBHOOK_URL ||
+    process.env.STOREFRONT_WEBHOOK_URL ||
+    ''
+  ).trim();
+  if (!rawUrl) {
+    return {configured: false, sent: false};
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return {configured: true, sent: false, error: 'Invalid STOREFRONT_STATUS_WEBHOOK_URL'};
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return {configured: true, sent: false, error: 'Unsupported webhook protocol'};
+  }
+
+  const secret =
+    (process.env.WEBHOOK_SECRET ||
+      process.env.ADMIN_WEBHOOK_SECRET ||
+      process.env.ADMIN_CONNECTION_KEY ||
+      '').trim();
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const res = await fetch(parsed.toString(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(secret
+          ? {
+              'x-webhook-secret': secret,
+              'x-connection-key': secret,
+            }
+          : {}),
+      },
+      body: JSON.stringify({
+        order_id: payload.order_id,
+        orderId: payload.order_id,
+        order_code: payload.order_id,
+        status: payload.status,
+        status_label: payload.status_label,
+        payment_status: payload.payment_status,
+        fulfillment_status: payload.fulfillment_status ?? payload.status,
+        updated_at: payload.updated_at,
+        timestamp: payload.updated_at,
+      }),
+      signal: controller.signal,
+    });
+    return {
+      configured: true,
+      sent: res.ok,
+      targetUrl: parsed.origin + parsed.pathname,
+      httpStatus: res.status,
+      ...(res.ok ? {} : {error: `HTTP ${res.status}`}),
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      sent: false,
+      targetUrl: parsed.origin + parsed.pathname,
+      error: err instanceof Error ? err.message : 'Webhook request failed',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function updateOrderStatusInStore(
@@ -1042,17 +1138,46 @@ export async function updateOrderStatusInStore(
           ? 'ยกเลิก'
           : 'รอดำเนินการ');
 
+  const updatedAt =
+    typeof patch.updatedAt === 'string' && !Number.isNaN(Date.parse(patch.updatedAt))
+      ? new Date(patch.updatedAt).toISOString()
+      : new Date().toISOString();
+
   const supabase = getSupabaseAdminClient();
   let updatedFromSupabase: AdminOrder | null = null;
 
   if (supabase) {
     try {
-      const {data, error} = await supabase
+      const extendedPayload: Record<string, unknown> = {
+        payment_status: nextPaymentStatus,
+        ...(nextFulfillmentStatus ? {fulfillment_status: nextFulfillmentStatus} : {}),
+        order_status_text: nextStatusText,
+        updated_at: updatedAt,
+      };
+      let {data, error} = await supabase
         .from('orders')
-        .update({payment_status: nextPaymentStatus})
+        .update(extendedPayload)
         .eq('order_code', normalizedCode)
         .select('*')
         .maybeSingle();
+
+      // Fall back gracefully to standard payment_status column if optional columns aren't in schema
+      if (
+        error &&
+        (error.message.includes('column') ||
+          error.message.includes('schema cache') ||
+          error.code === 'PGRST204' ||
+          error.code === '42703')
+      ) {
+        const retry = await supabase
+          .from('orders')
+          .update({payment_status: nextPaymentStatus})
+          .eq('order_code', normalizedCode)
+          .select('*')
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
 
       if (error) {
         if (!isSupabaseNetworkError(error.message)) {
@@ -1076,6 +1201,7 @@ export async function updateOrderStatusInStore(
       paymentStatus: nextPaymentStatus,
       ...(nextFulfillmentStatus ? {fulfillmentStatus: nextFulfillmentStatus} : {}),
       orderStatusText: nextStatusText,
+      updatedAt,
     };
     await writeOrders(localOrders);
     return localOrders[index];
@@ -1087,6 +1213,7 @@ export async function updateOrderStatusInStore(
       paymentStatus: nextPaymentStatus,
       ...(nextFulfillmentStatus ? {fulfillmentStatus: nextFulfillmentStatus} : {}),
       orderStatusText: nextStatusText,
+      updatedAt,
     };
     await writeOrders([mergedUpdated, ...localOrders]);
     return mergedUpdated;

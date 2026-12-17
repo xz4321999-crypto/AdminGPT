@@ -38,6 +38,7 @@ export interface AdminOrder {
   hasPdf?: boolean;
   totalAmount?: number;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface StoreIdentity {

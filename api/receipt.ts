@@ -98,6 +98,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         shipping_method: order.shippingMethod,
         payment_method: order.paymentMethod,
         payment_status: order.paymentStatus,
+        fulfillment_status: order.fulfillmentStatus ?? null,
+        order_status_text: order.orderStatusText ?? null,
         slip_url: order.slipUrl ?? null,
         has_pdf: Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl),
         pdf_url: order.pdfUrl ?? null,
@@ -109,6 +111,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         order_date: order.orderDate,
         receipt_date: order.receiptDate,
         created_at: order.createdAt ?? null,
+        updated_at: order.updatedAt ?? null,
       },
       order,
     });

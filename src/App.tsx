@@ -26,6 +26,7 @@ import {
   ShoppingBag,
   Truck,
   Wallet,
+  X,
   XCircle,
 } from 'lucide-react';
 import {CreateOrderModal} from './components/CreateOrderModal';
@@ -90,10 +91,24 @@ function mergeOrderHistory(incoming: AdminOrder[], existing: AdminOrder[]): Admi
   for (const order of incoming) {
     if (order && typeof order.id === 'string') {
       const prev = byId.get(order.id);
+      const prevUpdatedMs =
+        prev?.updatedAt && !Number.isNaN(Date.parse(prev.updatedAt)) ? Date.parse(prev.updatedAt) : 0;
+      const incomingUpdatedMs =
+        order.updatedAt && !Number.isNaN(Date.parse(order.updatedAt))
+          ? Date.parse(order.updatedAt)
+          : 0;
+      const keepPrevStatus = Boolean(prev && prevUpdatedMs > incomingUpdatedMs);
+
       byId.set(order.id, {
         ...order,
-        fulfillmentStatus: order.fulfillmentStatus || prev?.fulfillmentStatus,
-        orderStatusText: order.orderStatusText || prev?.orderStatusText,
+        paymentStatus: keepPrevStatus ? prev!.paymentStatus : order.paymentStatus,
+        fulfillmentStatus: keepPrevStatus
+          ? prev!.fulfillmentStatus
+          : order.fulfillmentStatus || prev?.fulfillmentStatus,
+        orderStatusText: keepPrevStatus
+          ? prev!.orderStatusText
+          : order.orderStatusText || prev?.orderStatusText,
+        updatedAt: keepPrevStatus ? prev!.updatedAt : order.updatedAt || prev?.updatedAt,
         notes: order.notes || prev?.notes,
         hasPdf: Boolean(
           order.hasPdf || prev?.hasPdf || order.pdfUrl || prev?.pdfUrl || prev?.pdfDataUrl,
@@ -171,6 +186,13 @@ export default function App() {
   const [isImportingPdf, setIsImportingPdf] = useState(false);
   const [isDraggingPdf, setIsDraggingPdf] = useState(false);
   const [expandedNotesOrderIds, setExpandedNotesOrderIds] = useState<Record<string, boolean>>({});
+  const [updatingOrderIds, setUpdatingOrderIds] = useState<Record<string, boolean>>({});
+  const [toastAlert, setToastAlert] = useState<{
+    id: number;
+    tone: 'success' | 'error';
+    title: string;
+    message: string;
+  } | null>(null);
   const [incomingBanner, setIncomingBanner] = useState<{
     message: string;
     tone: 'info' | 'error';
@@ -726,6 +748,14 @@ export default function App() {
     return sortOrdersNewestFirst(matched);
   }, [orders, searchQuery, statusFilter, sourceFilter]);
 
+  useEffect(() => {
+    if (!toastAlert) return;
+    const timer = window.setTimeout(() => {
+      setToastAlert(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [toastAlert]);
+
   const handleUpdateOrderStatus = async (
     orderId: string,
     patch: {
@@ -734,6 +764,17 @@ export default function App() {
       orderStatusText?: string;
     },
   ) => {
+    const nowIso = new Date().toISOString();
+    const targetLabel =
+      patch.orderStatusText ||
+      (patch.fulfillmentStatus
+        ? getFulfillmentLabel(patch.fulfillmentStatus)
+        : patch.paymentStatus === 'paid'
+          ? 'ชำระเงินแล้ว'
+          : patch.paymentStatus === 'cancelled'
+            ? 'ยกเลิก'
+            : 'รอดำเนินการ');
+
     const applyPatch = (o: AdminOrder): AdminOrder => {
       const nextFulfillment = patch.fulfillmentStatus ?? getEffectiveFulfillmentStatus(o);
       const nextPayment: PaymentStatus =
@@ -749,9 +790,11 @@ export default function App() {
         paymentStatus: nextPayment,
         fulfillmentStatus: nextFulfillment,
         orderStatusText: nextText,
+        updatedAt: nowIso,
       };
     };
 
+    setUpdatingOrderIds((prev) => ({...prev, [orderId]: true}));
     setOrders((prev) => prev.map((o) => (o.id === orderId ? applyPatch(o) : o)));
     setSelectedOrderForReceipt((prev) => (prev && prev.id === orderId ? applyPatch(prev) : prev));
 
@@ -759,20 +802,62 @@ export default function App() {
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
         method: 'PATCH',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(patch),
+        body: JSON.stringify({...patch, updatedAt: nowIso}),
       });
-      if (res.ok) {
-        const data = (await res.json()) as {order?: AdminOrder};
-        if (data.order) {
-          const updated = data.order;
-          setOrders((prev) => prev.map((o) => (o.id === updated.id ? {...o, ...updated} : o)));
-          setSelectedOrderForReceipt((prev) =>
-            prev && prev.id === updated.id ? {...prev, ...updated} : prev,
-          );
-        }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        success?: boolean;
+        error?: string;
+        statusLabel?: string;
+        updated_at?: string;
+        order?: AdminOrder;
+        webhook?: {configured?: boolean; sent?: boolean};
+      };
+
+      if (!res.ok) {
+        setToastAlert({
+          id: Date.now(),
+          tone: 'error',
+          title: 'อัปเดตสถานะไม่สำเร็จ',
+          message: data.error || `ไม่สามารถบันทึกสถานะของ #${orderId} ลงฐานข้อมูลได้`,
+        });
+        return;
       }
+
+      if (data.order) {
+        const updated = {
+          ...data.order,
+          updatedAt: data.order.updatedAt || data.updated_at || nowIso,
+        };
+        setOrders((prev) => prev.map((o) => (o.id === updated.id ? {...o, ...updated} : o)));
+        setSelectedOrderForReceipt((prev) =>
+          prev && prev.id === updated.id ? {...prev, ...updated} : prev,
+        );
+      }
+
+      const confirmedLabel = data.statusLabel || targetLabel;
+      const formattedTime = new Date(data.updated_at || nowIso).toLocaleTimeString('th-TH', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      setToastAlert({
+        id: Date.now(),
+        tone: 'success',
+        title: 'อัปเดตสถานะออเดอร์สำเร็จ',
+        message: `#${orderId} เปลี่ยนเป็น "${confirmedLabel}" แล้ว (${formattedTime})${
+          data.webhook?.sent ? ' · แจ้งเว็บหลักสำเร็จ' : ''
+        }`,
+      });
     } catch {
-      // Optimistic state kept
+      setToastAlert({
+        id: Date.now(),
+        tone: 'error',
+        title: 'เกิดข้อผิดพลาดในการเชื่อมต่อ',
+        message: `บันทึกสถานะ #${orderId} บนหน้าจอไว้ชั่วคราว แต่ไม่สามารถเชื่อมต่อฐานข้อมูลกลางได้`,
+      });
+    } finally {
+      setUpdatingOrderIds((prev) => ({...prev, [orderId]: false}));
     }
   };
 
@@ -849,25 +934,35 @@ export default function App() {
 
   const renderStatusActions = (order: AdminOrder) => {
     const fulfillment = getEffectiveFulfillmentStatus(order);
+    const isUpdating = Boolean(updatingOrderIds[order.id]);
+    const isShipping = fulfillment === 'shipping';
+    const isDelivered = fulfillment === 'delivered';
+    const isCancelled = fulfillment === 'cancelled';
+
     return (
-      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-        {fulfillment !== 'shipping' && fulfillment !== 'delivered' && fulfillment !== 'cancelled' && (
+      <div className="space-y-1.5 pt-1">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
+            disabled={isUpdating || isShipping}
             onClick={() =>
               handleUpdateOrderStatus(order.id, {
                 fulfillmentStatus: 'shipping',
                 orderStatusText: 'กำลังจัดส่ง',
               })
             }
-            className="px-2 py-1 rounded border border-[#00e5ff]/55 bg-[#00e5ff]/10 text-[#00e5ff] text-[11px] font-semibold hover:bg-[#00e5ff]/20 transition-colors cursor-pointer whitespace-nowrap"
+            className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              isShipping
+                ? 'bg-[#00e5ff] text-[#091522] border border-[#00e5ff] cursor-default'
+                : 'border border-[#00e5ff]/55 bg-[#00e5ff]/10 text-[#00e5ff] hover:bg-[#00e5ff]/20 cursor-pointer disabled:opacity-60'
+            }`}
           >
-            กำลังจัดส่ง
+            {isShipping ? '✓ กำลังจัดส่ง' : 'กำลังจัดส่ง'}
           </button>
-        )}
-        {fulfillment !== 'delivered' && fulfillment !== 'cancelled' && (
+
           <button
             type="button"
+            disabled={isUpdating || isDelivered}
             onClick={() =>
               handleUpdateOrderStatus(order.id, {
                 fulfillmentStatus: 'delivered',
@@ -875,23 +970,18 @@ export default function App() {
                 orderStatusText: 'จัดส่งสำเร็จ',
               })
             }
-            className="px-2 py-1 rounded border border-[#10b981]/55 bg-[#10b981]/10 text-[#10b981] text-[11px] font-semibold hover:bg-[#10b981]/20 transition-colors cursor-pointer whitespace-nowrap"
+            className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              isDelivered
+                ? 'bg-[#10b981] text-[#091522] border border-[#10b981] cursor-default'
+                : 'border border-[#10b981]/55 bg-[#10b981]/10 text-[#10b981] hover:bg-[#10b981]/20 cursor-pointer disabled:opacity-60'
+            }`}
           >
-            จัดส่งสำเร็จ
+            {isDelivered ? '✓ จัดส่งสำเร็จ' : 'จัดส่งสำเร็จ'}
           </button>
-        )}
-        {order.paymentStatus === 'pending' && fulfillment !== 'cancelled' && (
+
           <button
             type="button"
-            onClick={() => handleMarkAsPaid(order.id)}
-            className="px-2 py-1 rounded border border-[#f0b940]/55 bg-[#f0b940]/10 text-[#f0b940] text-[11px] font-semibold hover:bg-[#f0b940]/20 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            อนุมัติยอดชำระ
-          </button>
-        )}
-        {fulfillment !== 'cancelled' && fulfillment !== 'delivered' && (
-          <button
-            type="button"
+            disabled={isUpdating || isCancelled}
             onClick={() =>
               handleUpdateOrderStatus(order.id, {
                 fulfillmentStatus: 'cancelled',
@@ -899,26 +989,46 @@ export default function App() {
                 orderStatusText: 'ยกเลิก',
               })
             }
-            className="px-2 py-1 rounded border border-[#d946ef]/45 text-[#d946ef] text-[11px] font-medium hover:bg-[#d946ef]/15 transition-colors cursor-pointer whitespace-nowrap"
+            className={`px-2.5 py-1 rounded text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              isCancelled
+                ? 'bg-[#d946ef] text-white border border-[#d946ef] cursor-default'
+                : 'border border-[#d946ef]/50 text-[#d946ef] hover:bg-[#d946ef]/15 cursor-pointer disabled:opacity-60'
+            }`}
           >
-            ยกเลิก
+            {isCancelled ? '✓ ยกเลิก' : 'ยกเลิก'}
           </button>
-        )}
-        {(fulfillment === 'cancelled' || fulfillment === 'shipping') && (
-          <button
-            type="button"
-            onClick={() =>
-              handleUpdateOrderStatus(order.id, {
-                fulfillmentStatus: 'pending',
-                ...(fulfillment === 'cancelled' ? {paymentStatus: 'pending'} : {}),
-                orderStatusText: 'รอดำเนินการ',
-              })
-            }
-            className="px-2 py-1 rounded border border-[#CBD5E1]/30 text-[#CBD5E1] text-[11px] hover:text-white hover:border-[#f0b940]/50 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            ตั้งเป็นรอดำเนินการ
-          </button>
-        )}
+        </div>
+
+        {(order.paymentStatus === 'pending' && !isCancelled) || fulfillment !== 'pending' ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {order.paymentStatus === 'pending' && !isCancelled && (
+              <button
+                type="button"
+                disabled={isUpdating}
+                onClick={() => handleMarkAsPaid(order.id)}
+                className="px-2 py-0.5 rounded border border-[#f0b940]/55 bg-[#f0b940]/10 text-[#f0b940] text-[11px] font-semibold hover:bg-[#f0b940]/20 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                อนุมัติยอดชำระ
+              </button>
+            )}
+            {fulfillment !== 'pending' && (
+              <button
+                type="button"
+                disabled={isUpdating}
+                onClick={() =>
+                  handleUpdateOrderStatus(order.id, {
+                    fulfillmentStatus: 'pending',
+                    ...(isCancelled ? {paymentStatus: 'pending'} : {}),
+                    orderStatusText: 'รอดำเนินการ',
+                  })
+                }
+                className="px-2 py-0.5 rounded border border-[#CBD5E1]/30 text-[#CBD5E1] text-[11px] hover:text-white hover:border-[#f0b940]/50 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                ตั้งเป็นรอดำเนินการ
+              </button>
+            )}
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -1433,7 +1543,7 @@ export default function App() {
                           </td>
 
                           <td className="py-4 px-4 align-top">
-                            <div className="space-y-1.5 min-w-[180px]">
+                            <div className="space-y-1.5 min-w-[230px]">
                               {renderOrderStatusBadge(order)}
                               <div className="text-[11px] text-[#CBD5E1]">
                                 การชำระเงิน:{' '}
@@ -1453,6 +1563,16 @@ export default function App() {
                                       : 'รอตรวจสอบ'}
                                 </span>
                               </div>
+                              {order.updatedAt && !Number.isNaN(Date.parse(order.updatedAt)) && (
+                                <div className="text-[10px] font-mono text-[#94a3b8]">
+                                  อัปเดต:{' '}
+                                  {new Date(order.updatedAt).toLocaleTimeString('th-TH', {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                  })}
+                                </div>
+                              )}
                               {renderStatusActions(order)}
                             </div>
                           </td>
@@ -1513,6 +1633,16 @@ export default function App() {
                                 ? 'ยกเลิก'
                                 : 'รอตรวจสอบยอด'}
                           </div>
+                          {order.updatedAt && !Number.isNaN(Date.parse(order.updatedAt)) && (
+                            <div className="text-[10px] font-mono text-[#94a3b8]">
+                              อัปเดต:{' '}
+                              {new Date(order.updatedAt).toLocaleTimeString('th-TH', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                              })}
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -1680,6 +1810,37 @@ export default function App() {
           ) + 1
         }
       />
+      {/* Status Update Confirmation Toast (Never uses window.alert) */}
+      {toastAlert && (
+        <div
+          key={toastAlert.id}
+          role="status"
+          aria-live="polite"
+          className={`no-print fixed bottom-5 right-5 z-50 max-w-sm w-[calc(100vw-2.5rem)] rounded-xl bg-[#132942] border shadow-2xl p-4 flex items-start gap-3 transition-all ${
+            toastAlert.tone === 'success'
+              ? 'border-[#10b981] shadow-[0_8px_30px_rgba(16,185,129,0.28)]'
+              : 'border-[#d946ef] shadow-[0_8px_30px_rgba(217,70,239,0.28)]'
+          }`}
+        >
+          {toastAlert.tone === 'success' ? (
+            <CheckCircle2 className="w-5 h-5 text-[#10b981] shrink-0 mt-0.5" />
+          ) : (
+            <XCircle className="w-5 h-5 text-[#d946ef] shrink-0 mt-0.5" />
+          )}
+          <div className="flex-1 min-w-0 space-y-0.5">
+            <div className="text-xs sm:text-sm font-bold text-white">{toastAlert.title}</div>
+            <div className="text-xs text-[#CBD5E1] leading-relaxed">{toastAlert.message}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setToastAlert(null)}
+            aria-label="ปิดการแจ้งเตือน"
+            className="text-[#CBD5E1] hover:text-white cursor-pointer shrink-0 p-0.5"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

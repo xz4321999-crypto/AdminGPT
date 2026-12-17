@@ -5,6 +5,7 @@ import {
   getFulfillmentStatusLabel,
   isSameHostOrigin,
   normalizeFulfillmentStatus,
+  notifyStorefrontStatusWebhook,
   parseRequestBody,
   sendJson,
   updateOrderStatusInStore,
@@ -110,23 +111,53 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     rawStatusText ||
     (fulfillmentStatus ? getFulfillmentStatusLabel(fulfillmentStatus) : undefined);
 
+  const updatedAt = new Date().toISOString();
+
   try {
     const updatedOrder = await updateOrderStatusInStore(targetId, {
       ...(paymentStatus ? {paymentStatus} : {}),
       ...(fulfillmentStatus ? {fulfillmentStatus} : {}),
       ...(orderStatusText ? {orderStatusText} : {}),
+      updatedAt,
     });
     if (!updatedOrder) {
       sendJson(res, 404, {ok: false, error: 'ไม่พบคำสั่งซื้อที่ระบุ'});
       return;
     }
 
+    const effectiveFulfillment: FulfillmentStatus =
+      updatedOrder.fulfillmentStatus ??
+      (updatedOrder.paymentStatus === 'cancelled'
+        ? 'cancelled'
+        : updatedOrder.paymentStatus === 'paid'
+          ? 'delivered'
+          : 'pending');
+    const effectiveStatus = updatedOrder.fulfillmentStatus || updatedOrder.paymentStatus;
+    const effectiveLabel =
+      updatedOrder.orderStatusText || getFulfillmentStatusLabel(effectiveFulfillment);
+    const effectiveUpdatedAt = updatedOrder.updatedAt || updatedAt;
+
+    const webhook = await notifyStorefrontStatusWebhook({
+      order_id: updatedOrder.id,
+      status: effectiveStatus,
+      status_label: effectiveLabel,
+      payment_status: updatedOrder.paymentStatus,
+      fulfillment_status: updatedOrder.fulfillmentStatus,
+      updated_at: effectiveUpdatedAt,
+    });
+
     sendJson(res, 200, {
       success: true,
       ok: true,
+      order_id: updatedOrder.id,
       orderId: updatedOrder.id,
       order_code: updatedOrder.id,
+      status: effectiveStatus,
+      statusLabel: effectiveLabel,
+      updated_at: effectiveUpdatedAt,
+      updatedAt: effectiveUpdatedAt,
       order: updatedOrder,
+      webhook,
     });
   } catch (err) {
     const message =
