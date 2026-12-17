@@ -4,6 +4,7 @@ import {
   computeOrderTotal,
   getOrderByCode,
   isSupabaseConfigured,
+  normalizeOrderLookupCode,
   sendJson,
   type VercelRequest,
   type VercelResponse,
@@ -13,10 +14,10 @@ function extractOrderCodeQuery(req: VercelRequest): string {
   const query = req.query;
   const rawCandidate = query?.order_code ?? query?.orderCode ?? query?.id ?? query?.orderId;
   if (typeof rawCandidate === 'string' && rawCandidate.trim()) {
-    return cleanText(rawCandidate, 60).replace(/^#/, '');
+    return normalizeOrderLookupCode(rawCandidate);
   }
   if (Array.isArray(rawCandidate) && typeof rawCandidate[0] === 'string') {
-    return cleanText(rawCandidate[0], 60).replace(/^#/, '');
+    return normalizeOrderLookupCode(rawCandidate[0]);
   }
 
   if (req.url) {
@@ -28,7 +29,7 @@ function extractOrderCodeQuery(req: VercelRequest): string {
         parsed.searchParams.get('id') ??
         parsed.searchParams.get('orderId');
       if (urlCandidate) {
-        return cleanText(urlCandidate, 60).replace(/^#/, '');
+        return normalizeOrderLookupCode(urlCandidate);
       }
     } catch {
       // Ignore invalid URL
@@ -72,7 +73,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       sendJson(res, 404, {
         ok: false,
         order_code: orderCode,
-        error: `ไม่พบข้อมูลใบเสร็จสำหรับคำสั่งซื้อ ${orderCode}`,
+        error: `ไม่พบข้อมูลคำสั่งซื้อ รหัสคำสั่งซื้อ: #${orderCode} — กรุณาตรวจสอบรหัสคำสั่งซื้อใหม่อีกครั้ง`,
       });
       return;
     }

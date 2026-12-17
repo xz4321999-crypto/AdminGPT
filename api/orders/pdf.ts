@@ -2,8 +2,10 @@ import {
   applyCorsHeaders,
   cleanText,
   extractConnectionKey,
+  getOrderByCode,
   isAuthConfigured,
   isSameOriginAdminBrowser,
+  normalizeOrderLookupCode,
   readOrderPdf,
   sendJson,
   verifyConnectionKey,
@@ -14,10 +16,10 @@ import {
 function getOrderCodeParam(req: VercelRequest): string {
   const raw = req.query?.order_code ?? req.query?.orderCode ?? req.query?.id;
   if (typeof raw === 'string' && raw.trim()) {
-    return cleanText(raw, 60).replace(/^#/, '');
+    return normalizeOrderLookupCode(raw);
   }
   if (Array.isArray(raw) && typeof raw[0] === 'string') {
-    return cleanText(raw[0], 60).replace(/^#/, '');
+    return normalizeOrderLookupCode(raw[0]);
   }
   if (req.url) {
     try {
@@ -26,7 +28,7 @@ function getOrderCodeParam(req: VercelRequest): string {
         parsed.searchParams.get('order_code') ??
         parsed.searchParams.get('orderCode') ??
         parsed.searchParams.get('id');
-      if (val) return cleanText(val, 60).replace(/^#/, '');
+      if (val) return normalizeOrderLookupCode(val);
     } catch {
       // Ignore malformed URL
     }
@@ -72,9 +74,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const found = await readOrderPdf(orderCode);
+  let found = await readOrderPdf(orderCode);
   if (!found) {
-    sendJson(res, 404, {ok: false, error: `ไม่พบไฟล์ PDF สำหรับคำสั่งซื้อ ${orderCode}`});
+    const resolvedOrder = await getOrderByCode(orderCode);
+    if (resolvedOrder) {
+      found = await readOrderPdf(resolvedOrder.id);
+    }
+  }
+  if (!found) {
+    sendJson(res, 404, {
+      ok: false,
+      order_code: orderCode,
+      error: `ไม่พบไฟล์ PDF สำหรับรหัสคำสั่งซื้อ #${orderCode}`,
+    });
     return;
   }
 

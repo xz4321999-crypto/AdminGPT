@@ -949,8 +949,45 @@ export async function listStoredPdfKeys(): Promise<Set<string>> {
   return keys;
 }
 
+export function normalizeOrderLookupCode(rawCode: unknown): string {
+  if (typeof rawCode !== 'string') return '';
+  let text = rawCode.trim();
+  if (text.includes('%')) {
+    try {
+      text = decodeURIComponent(text);
+    } catch {
+      // Keep original text if malformed percent encoding
+    }
+  }
+  return cleanText(text, 60).replace(/^#+/, '').trim();
+}
+
+function canonicalOrderKey(rawCode: unknown): string {
+  return normalizeOrderLookupCode(rawCode).toLowerCase();
+}
+
+function compactOrderKey(rawCode: unknown): string {
+  return canonicalOrderKey(rawCode).replace(/[\s_-]+/g, '');
+}
+
+export function isOrderMatchingCode(order: AdminOrder, candidateCode: unknown): boolean {
+  const target = canonicalOrderKey(candidateCode);
+  if (!target) return false;
+  const fields = [order.id, order.receiptNumber, order.trackingCode].filter(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  );
+  if (fields.some((f) => canonicalOrderKey(f) === target)) {
+    return true;
+  }
+  const targetCompact = compactOrderKey(candidateCode);
+  if (targetCompact.length >= 4) {
+    return fields.some((f) => compactOrderKey(f) === targetCompact);
+  }
+  return false;
+}
+
 export async function getOrderByCode(orderCode: string): Promise<AdminOrder | null> {
-  const normalizedCode = cleanText(orderCode, 60).replace(/^#/, '');
+  const normalizedCode = normalizeOrderLookupCode(orderCode);
   if (!normalizedCode) return null;
 
   const storedPdfKeys = await listStoredPdfKeys();
@@ -973,7 +1010,8 @@ export async function getOrderByCode(orderCode: string): Promise<AdminOrder | nu
       const {data, error} = await supabase
         .from('orders')
         .select('*')
-        .eq('order_code', normalizedCode)
+        .in('order_code', [normalizedCode, `#${normalizedCode}`])
+        .limit(1)
         .maybeSingle();
 
       if (error) {
@@ -983,7 +1021,7 @@ export async function getOrderByCode(orderCode: string): Promise<AdminOrder | nu
       } else if (data) {
         const mapped = mapSupabaseRowToAdminOrder(data as Record<string, unknown>);
         if (mapped) {
-          const localMatch = readLocalOrders().find((o) => o.id.replace(/^#/, '') === normalizedCode);
+          const localMatch = readLocalOrders().find((o) => isOrderMatchingCode(o, normalizedCode));
           return withPdfFields({
             ...(localMatch || {}),
             ...mapped,
@@ -998,8 +1036,9 @@ export async function getOrderByCode(orderCode: string): Promise<AdminOrder | nu
     }
   }
 
-  const localOrders = readLocalOrders();
-  const found = localOrders.find((o) => o.id.replace(/^#/, '') === normalizedCode);
+  // Fallback: search across full merged order history (handles case differences, receiptNumber, trackingCode)
+  const allOrders = await readOrders();
+  const found = allOrders.find((o) => isOrderMatchingCode(o, normalizedCode));
   return found ? withPdfFields(found) : null;
 }
 
@@ -1008,6 +1047,7 @@ export interface OrderStatusUpdateInput {
   fulfillmentStatus?: FulfillmentStatus;
   orderStatusText?: string;
   updatedAt?: string;
+  fallbackOrder?: AdminOrder;
 }
 
 export interface StorefrontWebhookResult {
@@ -1102,15 +1142,29 @@ export async function updateOrderStatusInStore(
   orderCode: string,
   updateInput: PaymentStatus | OrderStatusUpdateInput,
 ): Promise<AdminOrder | null> {
-  const normalizedCode = cleanText(orderCode, 60).replace(/^#/, '');
+  const normalizedCode = normalizeOrderLookupCode(orderCode);
   if (!normalizedCode) return null;
 
   const patch: OrderStatusUpdateInput =
     typeof updateInput === 'string' ? {paymentStatus: updateInput} : updateInput;
 
   const localOrders = readLocalOrders();
-  const index = localOrders.findIndex((o) => o.id.replace(/^#/, '') === normalizedCode);
-  const existingOrder = index !== -1 ? localOrders[index] : undefined;
+  const index = localOrders.findIndex((o) => isOrderMatchingCode(o, normalizedCode));
+  let existingOrder = index !== -1 ? localOrders[index] : undefined;
+
+  if (!existingOrder) {
+    const allOrders = await readOrders();
+    existingOrder = allOrders.find((o) => isOrderMatchingCode(o, normalizedCode));
+  }
+
+  if (!existingOrder && patch.fallbackOrder && isOrderMatchingCode(patch.fallbackOrder, normalizedCode)) {
+    const saved = await saveOrderToHistory(patch.fallbackOrder);
+    existingOrder = saved.find((o) => isOrderMatchingCode(o, normalizedCode)) || patch.fallbackOrder;
+  }
+
+  const resolvedOrderCode = existingOrder?.id
+    ? existingOrder.id.replace(/^#+/, '').trim()
+    : normalizedCode;
 
   const nextFulfillmentStatus: FulfillmentStatus | undefined =
     patch.fulfillmentStatus ??
@@ -1148,6 +1202,14 @@ export async function updateOrderStatusInStore(
 
   if (supabase) {
     try {
+      const candidateOrderCodes = Array.from(
+        new Set([
+          resolvedOrderCode,
+          `#${resolvedOrderCode}`,
+          normalizedCode,
+          `#${normalizedCode}`,
+        ]),
+      );
       const extendedPayload: Record<string, unknown> = {
         payment_status: nextPaymentStatus,
         ...(nextFulfillmentStatus ? {fulfillment_status: nextFulfillmentStatus} : {}),
@@ -1157,8 +1219,9 @@ export async function updateOrderStatusInStore(
       let {data, error} = await supabase
         .from('orders')
         .update(extendedPayload)
-        .eq('order_code', normalizedCode)
+        .in('order_code', candidateOrderCodes)
         .select('*')
+        .limit(1)
         .maybeSingle();
 
       // Fall back gracefully to standard payment_status column if optional columns aren't in schema
@@ -1172,8 +1235,9 @@ export async function updateOrderStatusInStore(
         const retry = await supabase
           .from('orders')
           .update({payment_status: nextPaymentStatus})
-          .eq('order_code', normalizedCode)
+          .in('order_code', candidateOrderCodes)
           .select('*')
+          .limit(1)
           .maybeSingle();
         data = retry.data;
         error = retry.error;
@@ -1194,28 +1258,31 @@ export async function updateOrderStatusInStore(
     }
   }
 
-  if (index !== -1) {
-    localOrders[index] = {
-      ...localOrders[index],
+  const latestLocalOrders = readLocalOrders();
+  const latestIndex = latestLocalOrders.findIndex((o) => isOrderMatchingCode(o, resolvedOrderCode));
+  if (latestIndex !== -1) {
+    latestLocalOrders[latestIndex] = {
+      ...latestLocalOrders[latestIndex],
       ...(updatedFromSupabase || {}),
       paymentStatus: nextPaymentStatus,
       ...(nextFulfillmentStatus ? {fulfillmentStatus: nextFulfillmentStatus} : {}),
       orderStatusText: nextStatusText,
       updatedAt,
     };
-    await writeOrders(localOrders);
-    return localOrders[index];
+    await writeOrders(latestLocalOrders);
+    return latestLocalOrders[latestIndex];
   }
 
-  if (updatedFromSupabase) {
+  const baseOrder = updatedFromSupabase || existingOrder;
+  if (baseOrder) {
     const mergedUpdated: AdminOrder = {
-      ...updatedFromSupabase,
+      ...baseOrder,
       paymentStatus: nextPaymentStatus,
       ...(nextFulfillmentStatus ? {fulfillmentStatus: nextFulfillmentStatus} : {}),
       orderStatusText: nextStatusText,
       updatedAt,
     };
-    await writeOrders([mergedUpdated, ...localOrders]);
+    await writeOrders([mergedUpdated, ...latestLocalOrders]);
     return mergedUpdated;
   }
 

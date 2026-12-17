@@ -5,6 +5,8 @@ import {
   getFulfillmentStatusLabel,
   isSameHostOrigin,
   normalizeFulfillmentStatus,
+  normalizeIncomingOrder,
+  normalizeOrderLookupCode,
   notifyStorefrontStatusWebhook,
   parseRequestBody,
   sendJson,
@@ -71,14 +73,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const rawId = req.query?.id;
-  const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
-  const targetId = typeof idValue === 'string' ? idValue.trim().slice(0, 60) : '';
-
   const rec = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const rawId = req.query?.id ?? rec.order_id ?? rec.orderId ?? rec.order_code;
+  const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
+  const targetId = normalizeOrderLookupCode(idValue);
   const rawPaymentStatus = rec.paymentStatus ?? rec.payment_status;
   const rawFulfillmentInput = rec.fulfillmentStatus ?? rec.fulfillment_status ?? rec.status;
   const rawStatusText = cleanText(rec.orderStatusText ?? rec.order_status_text, 100);
+  const fallbackOrder = rec.orderSnapshot ? normalizeIncomingOrder(rec.orderSnapshot) ?? undefined : undefined;
 
   let paymentStatus: PaymentStatus | undefined;
   if (
@@ -119,9 +121,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       ...(fulfillmentStatus ? {fulfillmentStatus} : {}),
       ...(orderStatusText ? {orderStatusText} : {}),
       updatedAt,
+      ...(fallbackOrder ? {fallbackOrder} : {}),
     });
     if (!updatedOrder) {
-      sendJson(res, 404, {ok: false, error: 'ไม่พบคำสั่งซื้อที่ระบุ'});
+      sendJson(res, 404, {
+        ok: false,
+        order_code: targetId,
+        error: `ไม่พบคำสั่งซื้อ รหัสคำสั่งซื้อ: #${targetId} — กรุณาตรวจสอบรหัสคำสั่งซื้อใหม่อีกครั้ง`,
+      });
       return;
     }
 

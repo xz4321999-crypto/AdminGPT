@@ -716,8 +716,44 @@ export default function App() {
     };
   }, [orders]);
 
+  const matchesSearchQuery = useCallback((order: AdminOrder, rawQuery: string): boolean => {
+    const q = rawQuery.trim().toLowerCase();
+    if (!q) return true;
+    const qCode = q.replace(/^#+/, '').replace(/\s+/g, '');
+    const qCompact = qCode.replace(/[-_]+/g, '');
+
+    const codeFields = [order.id, order.receiptNumber, order.trackingCode].filter(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    const matchesCode = codeFields.some((code) => {
+      const normalized = code.replace(/^#+/, '').trim().toLowerCase();
+      if (normalized.includes(q) || (qCode && normalized.includes(qCode))) {
+        return true;
+      }
+      if (qCompact.length >= 3) {
+        return normalized.replace(/[\s\-_]+/g, '').includes(qCompact);
+      }
+      return false;
+    });
+    if (matchesCode) return true;
+
+    const itemMatch = order.items.some(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.sku.toLowerCase().includes(q) ||
+        (item.option?.toLowerCase().includes(q) ?? false),
+    );
+    return (
+      order.customerName.toLowerCase().includes(q) ||
+      order.customerPhone.toLowerCase().includes(q) ||
+      order.customerContact.toLowerCase().includes(q) ||
+      order.shippingAddress.toLowerCase().includes(q) ||
+      (order.notes?.toLowerCase().includes(q) ?? false) ||
+      itemMatch
+    );
+  }, []);
+
   const filteredOrders = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     const matched = orders.filter((order) => {
       const effectiveFulfillment = getEffectiveFulfillmentStatus(order);
       if (statusFilter === 'paid') {
@@ -726,27 +762,21 @@ export default function App() {
         if (effectiveFulfillment !== statusFilter) return false;
       }
       if (sourceFilter === 'web' && order.source !== 'gg-six-sepia.vercel.app') return false;
-      if (!q) return true;
-      const itemMatch = order.items.some(
-        (item) =>
-          item.name.toLowerCase().includes(q) ||
-          item.sku.toLowerCase().includes(q) ||
-          (item.option?.toLowerCase().includes(q) ?? false),
-      );
-      return (
-        order.id.toLowerCase().includes(q) ||
-        order.receiptNumber.toLowerCase().includes(q) ||
-        (order.trackingCode?.toLowerCase().includes(q) ?? false) ||
-        order.customerName.toLowerCase().includes(q) ||
-        order.customerPhone.toLowerCase().includes(q) ||
-        order.customerContact.toLowerCase().includes(q) ||
-        order.shippingAddress.toLowerCase().includes(q) ||
-        (order.notes?.toLowerCase().includes(q) ?? false) ||
-        itemMatch
-      );
+      return matchesSearchQuery(order, searchQuery);
     });
     return sortOrdersNewestFirst(matched);
-  }, [orders, searchQuery, statusFilter, sourceFilter]);
+  }, [orders, searchQuery, statusFilter, sourceFilter, matchesSearchQuery]);
+
+  const matchesOutsideActiveFilters = useMemo(() => {
+    const q = searchQuery.trim();
+    if (!q || filteredOrders.length > 0) return [];
+    return sortOrdersNewestFirst(orders.filter((order) => matchesSearchQuery(order, q)));
+  }, [orders, searchQuery, filteredOrders.length, matchesSearchQuery]);
+
+  const recentOrderCodes = useMemo(
+    () => sortOrdersNewestFirst(orders).slice(0, 6),
+    [orders],
+  );
 
   useEffect(() => {
     if (!toastAlert) return;
@@ -794,6 +824,11 @@ export default function App() {
       };
     };
 
+    const targetOrder = orders.find((o) => o.id === orderId);
+    const orderSnapshot = targetOrder
+      ? (({pdfDataUrl: _drop, ...rest}) => rest)(targetOrder)
+      : undefined;
+
     setUpdatingOrderIds((prev) => ({...prev, [orderId]: true}));
     setOrders((prev) => prev.map((o) => (o.id === orderId ? applyPatch(o) : o)));
     setSelectedOrderForReceipt((prev) => (prev && prev.id === orderId ? applyPatch(prev) : prev));
@@ -802,7 +837,12 @@ export default function App() {
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/status`, {
         method: 'PATCH',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({...patch, updatedAt: nowIso}),
+        body: JSON.stringify({
+          ...patch,
+          order_id: orderId,
+          updatedAt: nowIso,
+          ...(orderSnapshot ? {orderSnapshot} : {}),
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -819,7 +859,9 @@ export default function App() {
           id: Date.now(),
           tone: 'error',
           title: 'อัปเดตสถานะไม่สำเร็จ',
-          message: data.error || `ไม่สามารถบันทึกสถานะของ #${orderId} ลงฐานข้อมูลได้`,
+          message:
+            data.error ||
+            `ไม่สามารถบันทึกสถานะ รหัสคำสั่งซื้อ #${orderId.replace(/^#+/, '')} ลงฐานข้อมูลได้`,
         });
         return;
       }
@@ -1373,9 +1415,68 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="p-12 text-center space-y-3">
-                <p className="text-base font-semibold text-white">ไม่พบคำสั่งซื้อที่ตรงกับเงื่อนไข</p>
-                <p className="text-xs text-[#CBD5E1]">ลองเปลี่ยนคำค้นหาหรือรีเซ็ตตัวกรองสถานะ</p>
+              <div className="p-10 sm:p-12 text-center space-y-4">
+                <p className="text-base font-semibold text-white">
+                  {matchesOutsideActiveFilters.length > 0
+                    ? `พบรหัสคำสั่งซื้อที่ค้นหาอยู่ในสถานะอื่น (${matchesOutsideActiveFilters.length} รายการ)`
+                    : 'ไม่พบคำสั่งซื้อที่ตรงกับเงื่อนไข — กรุณาดูรหัสคำสั่งซื้อ'}
+                </p>
+
+                {matchesOutsideActiveFilters.length > 0 ? (
+                  <div className="space-y-3">
+                    <p className="text-xs text-[#CBD5E1]">
+                      รายการที่ตรงกับคำค้นหาถูกกรองออกโดยตัวกรองสถานะ/แหล่งที่มาปัจจุบัน
+                    </p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      {matchesOutsideActiveFilters.slice(0, 5).map((match) => (
+                        <button
+                          key={match.id}
+                          type="button"
+                          onClick={() => {
+                            setStatusFilter('all');
+                            setSourceFilter('all');
+                            setSearchQuery(match.id.replace(/^#+/, ''));
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#091522] border border-[#00e5ff]/50 text-xs font-mono text-[#00e5ff] hover:bg-[#00e5ff]/15 cursor-pointer"
+                        >
+                          <span>#{match.id.replace(/^#+/, '')}</span>
+                          <span className="text-[#CBD5E1] font-sans">
+                            ({getFulfillmentLabel(getEffectiveFulfillmentStatus(match))})
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <p className="text-xs text-[#CBD5E1]">
+                      ตรวจสอบรหัสคำสั่งซื้อ (เช่น <span className="font-mono text-[#f0b940]">ORD-...</span> หรือ{' '}
+                      <span className="font-mono text-[#f0b940]">GP-...</span> ไม่ต้องใส่เครื่องหมาย # ก็ได้)
+                    </p>
+                    {recentOrderCodes.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] text-[#94a3b8]">รหัสคำสั่งซื้อที่มีในระบบล่าสุด:</div>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          {recentOrderCodes.map((entry) => (
+                            <button
+                              key={entry.id}
+                              type="button"
+                              onClick={() => {
+                                setStatusFilter('all');
+                                setSourceFilter('all');
+                                setSearchQuery(entry.id.replace(/^#+/, ''));
+                              }}
+                              className="px-2.5 py-1 rounded bg-[#091522] border border-[#f0b940]/35 text-[11px] font-mono text-[#f0b940] hover:border-[#00e5ff] hover:text-[#00e5ff] transition-colors cursor-pointer"
+                            >
+                              #{entry.id.replace(/^#+/, '')} · {entry.customerName}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
