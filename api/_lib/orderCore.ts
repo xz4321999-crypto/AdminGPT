@@ -80,10 +80,12 @@ export const MAX_PDF_BYTES = 5 * 1024 * 1024;
 export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 
 const ORDERS_STORE_SYMBOL = Symbol.for('gearpro.orders');
+const DELETED_ORDERS_SYMBOL = Symbol.for('gearpro.deletedOrders');
 const BRIDGE_AUTH_SYMBOL = Symbol.for('gearpro.bridgeAuth');
 const SUPABASE_CLIENT_SYMBOL = Symbol.for('gearpro.supabaseClient');
 const PDF_STORE_SYMBOL = Symbol.for('gearpro.orderPdfs');
 const KV_ORDERS_KEY = 'gearpro:orders:v1';
+const KV_DELETED_ORDERS_KEY = 'gearpro:deleted-orders:v1';
 const SUPABASE_PDF_BUCKET = 'order-pdfs';
 
 interface StoredPdfEntry {
@@ -158,12 +160,27 @@ function resolveAuthFilePath(): string {
   return path.resolve(process.cwd(), 'storage', 'bridge-auth.json');
 }
 
+function resolveDeletedOrdersFilePath(): string {
+  if (process.env.VERCEL) {
+    return path.resolve('/tmp', 'gearpro-deleted-orders.json');
+  }
+  return path.resolve(process.cwd(), 'storage', 'deleted-orders.json');
+}
+
 function getGlobalOrders(): AdminOrder[] | undefined {
   return (globalThis as Record<symbol, AdminOrder[] | undefined>)[ORDERS_STORE_SYMBOL];
 }
 
 function setGlobalOrders(orders: AdminOrder[]): void {
   (globalThis as Record<symbol, AdminOrder[] | undefined>)[ORDERS_STORE_SYMBOL] = orders;
+}
+
+function getGlobalDeletedOrderIds(): string[] | undefined {
+  return (globalThis as Record<symbol, string[] | undefined>)[DELETED_ORDERS_SYMBOL];
+}
+
+function setGlobalDeletedOrderIds(ids: string[]): void {
+  (globalThis as Record<symbol, string[] | undefined>)[DELETED_ORDERS_SYMBOL] = ids;
 }
 
 export function getHeader(req: IncomingMessage, name: string): string {
@@ -258,6 +275,19 @@ export function extractConnectionKey(req: IncomingMessage, body?: unknown): stri
   return '';
 }
 
+function getRequestHosts(req: IncomingMessage): string[] {
+  const raw = [getHeader(req, 'x-forwarded-host'), getHeader(req, 'host')];
+  const hosts: string[] = [];
+  for (const item of raw) {
+    if (!item) continue;
+    for (const part of item.split(',')) {
+      const trimmed = part.trim().toLowerCase();
+      if (trimmed) hosts.push(trimmed);
+    }
+  }
+  return hosts;
+}
+
 export function isAllowedOrigin(origin: string | undefined, hostHeader: string | undefined): boolean {
   if (!origin) return true;
   if (origin === STOREFRONT_ORIGIN || origin === ADMIN_ORIGIN) return true;
@@ -265,7 +295,7 @@ export function isAllowedOrigin(origin: string | undefined, hostHeader: string |
   if (origin === 'http://localhost:3000' || origin === 'http://127.0.0.1:3000') return true;
   try {
     const parsed = new URL(origin);
-    if (hostHeader && parsed.host === hostHeader) return true;
+    if (hostHeader && parsed.host.toLowerCase() === hostHeader.toLowerCase()) return true;
   } catch {
     return false;
   }
@@ -274,10 +304,11 @@ export function isAllowedOrigin(origin: string | undefined, hostHeader: string |
 
 export function isSameHostOrigin(req: IncomingMessage): boolean {
   const origin = getHeader(req, 'origin');
-  const host = getHeader(req, 'host');
-  if (!origin || !host) return false;
+  const hosts = getRequestHosts(req);
+  if (!origin || hosts.length === 0) return false;
   try {
-    return new URL(origin).host === host;
+    const originHost = new URL(origin).host.toLowerCase();
+    return hosts.includes(originHost);
   } catch {
     return false;
   }
@@ -289,10 +320,11 @@ export function isSameOriginAdminBrowser(req: IncomingMessage): boolean {
   if (isSameHostOrigin(req)) return true;
 
   const referer = getHeader(req, 'referer');
-  const host = getHeader(req, 'host');
-  if (referer && host) {
+  const hosts = getRequestHosts(req);
+  if (referer && hosts.length > 0) {
     try {
-      return new URL(referer).host === host;
+      const refHost = new URL(referer).host.toLowerCase();
+      return hosts.includes(refHost);
     } catch {
       return false;
     }
@@ -633,13 +665,25 @@ export async function readOrders(): Promise<AdminOrder[]> {
         const mapped = (Array.isArray(data) ? data : [])
           .map((row) => mapSupabaseRowToAdminOrder(row as Record<string, unknown>))
           .filter((o): o is AdminOrder => o !== null);
+        const deletedSet = new Set((await readDeletedOrderIds()).map((id) => canonicalOrderKey(id)));
+        const filteredMapped = mapped.filter((o) => !deletedSet.has(canonicalOrderKey(o.id)));
+        const filteredLocal = localOrders.filter((o) => !deletedSet.has(canonicalOrderKey(o.id)));
 
         const storedPdfKeys = await listStoredPdfKeys();
 
         // Preserve extra local-only metadata (like trackingCode, receiptNumber, pdfDataUrl) when matching same order_code
-        const localById = new Map(localOrders.map((o) => [o.id, o]));
-        const enriched = mapped.map((sbOrder) => {
+        const localById = new Map(filteredLocal.map((o) => [o.id, o]));
+        const enriched = filteredMapped.map((sbOrder) => {
           const localMatch = localById.get(sbOrder.id);
+          const sbUpdatedMs =
+            sbOrder.updatedAt && !Number.isNaN(Date.parse(sbOrder.updatedAt))
+              ? Date.parse(sbOrder.updatedAt)
+              : 0;
+          const localUpdatedMs =
+            localMatch?.updatedAt && !Number.isNaN(Date.parse(localMatch.updatedAt))
+              ? Date.parse(localMatch.updatedAt)
+              : 0;
+          const preferLocalStatus = Boolean(localMatch && localUpdatedMs > sbUpdatedMs);
           const hasStoredPdf =
             storedPdfKeys.has(safePdfStorageKey(sbOrder.id)) ||
             Boolean(localMatch?.hasPdf || localMatch?.pdfUrl || localMatch?.pdfDataUrl);
@@ -647,9 +691,16 @@ export async function readOrders(): Promise<AdminOrder[]> {
             ...(localMatch || {}),
             ...sbOrder,
             trackingCode: sbOrder.trackingCode || localMatch?.trackingCode,
-            fulfillmentStatus: localMatch?.fulfillmentStatus || sbOrder.fulfillmentStatus,
-            orderStatusText: localMatch?.orderStatusText || sbOrder.orderStatusText,
-            updatedAt: sbOrder.updatedAt || localMatch?.updatedAt,
+            fulfillmentStatus: preferLocalStatus
+              ? localMatch?.fulfillmentStatus || sbOrder.fulfillmentStatus
+              : sbOrder.fulfillmentStatus || localMatch?.fulfillmentStatus,
+            orderStatusText: preferLocalStatus
+              ? localMatch?.orderStatusText || sbOrder.orderStatusText
+              : sbOrder.orderStatusText || localMatch?.orderStatusText,
+            paymentStatus: preferLocalStatus ? localMatch!.paymentStatus : sbOrder.paymentStatus,
+            updatedAt: preferLocalStatus
+              ? localMatch?.updatedAt || sbOrder.updatedAt
+              : sbOrder.updatedAt || localMatch?.updatedAt,
             customerContact:
               sbOrder.customerContact !== '-'
                 ? sbOrder.customerContact
@@ -666,7 +717,7 @@ export async function readOrders(): Promise<AdminOrder[]> {
           };
         });
 
-        const merged = mergeOrderLists(enriched, localOrders);
+        const merged = mergeOrderLists(enriched, filteredLocal);
         writeLocalOrders(merged);
         return merged;
       }
@@ -679,36 +730,41 @@ export async function readOrders(): Promise<AdminOrder[]> {
     }
   }
 
+  const deletedSet = new Set((await readDeletedOrderIds()).map((id) => canonicalOrderKey(id)));
+  const activeLocalOrders = localOrders.filter((o) => !deletedSet.has(canonicalOrderKey(o.id)));
+
   const storedPdfKeys = await listStoredPdfKeys();
   const hydrateLocalPdf = (orders: AdminOrder[]): AdminOrder[] =>
     sortOrdersNewestFirst(
-      orders.map((order) => {
-        const hasStoredPdf =
-          storedPdfKeys.has(safePdfStorageKey(order.id)) ||
-          Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
-        if (!hasStoredPdf) return order;
-        return {
-          ...order,
-          hasPdf: true,
-          pdfUrl: order.pdfUrl || buildOrderPdfApiUrl(order.id),
-          pdfFileName: order.pdfFileName || `${order.id}.pdf`,
-        };
-      }),
+      orders
+        .filter((o) => !deletedSet.has(canonicalOrderKey(o.id)))
+        .map((order) => {
+          const hasStoredPdf =
+            storedPdfKeys.has(safePdfStorageKey(order.id)) ||
+            Boolean(order.hasPdf || order.pdfUrl || order.pdfDataUrl);
+          if (!hasStoredPdf) return order;
+          return {
+            ...order,
+            hasPdf: true,
+            pdfUrl: order.pdfUrl || buildOrderPdfApiUrl(order.id),
+            pdfFileName: order.pdfFileName || `${order.id}.pdf`,
+          };
+        }),
     );
 
   const kv = getKvConfig();
-  if (!kv) return hydrateLocalPdf(localOrders);
+  if (!kv) return hydrateLocalPdf(activeLocalOrders);
 
   try {
     const res = await fetch(`${kv.url}/get/${encodeURIComponent(KV_ORDERS_KEY)}`, {
       headers: {Authorization: `Bearer ${kv.token}`},
     });
-    if (!res.ok) return hydrateLocalPdf(localOrders);
+    if (!res.ok) return hydrateLocalPdf(activeLocalOrders);
     const data = (await res.json()) as {result?: unknown};
     if (typeof data.result === 'string' && data.result.trim()) {
       const parsed = JSON.parse(data.result);
       if (Array.isArray(parsed)) {
-        const merged = hydrateLocalPdf(mergeOrderLists(parsed as AdminOrder[], localOrders));
+        const merged = hydrateLocalPdf(mergeOrderLists(parsed as AdminOrder[], activeLocalOrders));
         writeLocalOrders(merged);
         return merged;
       }
@@ -716,7 +772,7 @@ export async function readOrders(): Promise<AdminOrder[]> {
   } catch {
     // Fallback to local/memory orders
   }
-  return hydrateLocalPdf(localOrders);
+  return hydrateLocalPdf(activeLocalOrders);
 }
 
 export async function writeOrders(orders: AdminOrder[]): Promise<void> {
@@ -797,6 +853,7 @@ export async function saveOrderToHistory(order: AdminOrder): Promise<AdminOrder[
     }
   }
 
+  await unmarkDeletedOrderId(persistedOrder.id);
   const existingLocal = readLocalOrders();
   const deduped = existingLocal.filter((o) => o.id !== persistedOrder.id);
   const updatedLocal = sortOrdersNewestFirst([persistedOrder, ...deduped]);
@@ -1287,6 +1344,182 @@ export async function updateOrderStatusInStore(
   }
 
   return null;
+}
+
+function readLocalDeletedOrderIds(): string[] {
+  const cached = getGlobalDeletedOrderIds();
+  if (cached) return cached;
+  try {
+    const filePath = resolveDeletedOrdersFilePath();
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        const ids = parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        setGlobalDeletedOrderIds(ids);
+        return ids;
+      }
+    }
+  } catch {
+    // Ignore read errors
+  }
+  const empty: string[] = [];
+  setGlobalDeletedOrderIds(empty);
+  return empty;
+}
+
+function writeLocalDeletedOrderIds(ids: string[]): void {
+  const capped = ids.slice(0, 500);
+  setGlobalDeletedOrderIds(capped);
+  try {
+    const filePath = resolveDeletedOrdersFilePath();
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, {recursive: true});
+    }
+    fs.writeFileSync(filePath, JSON.stringify(capped, null, 2), 'utf8');
+  } catch {
+    // Memory cache remains active
+  }
+}
+
+export async function readDeletedOrderIds(): Promise<string[]> {
+  const localIds = readLocalDeletedOrderIds();
+  const kv = getKvConfig();
+  if (!kv) return localIds;
+  try {
+    const res = await fetch(`${kv.url}/get/${encodeURIComponent(KV_DELETED_ORDERS_KEY)}`, {
+      headers: {Authorization: `Bearer ${kv.token}`},
+    });
+    if (!res.ok) return localIds;
+    const data = (await res.json()) as {result?: unknown};
+    if (typeof data.result === 'string' && data.result.trim()) {
+      const parsed = JSON.parse(data.result);
+      if (Array.isArray(parsed)) {
+        const merged = Array.from(
+          new Set([...parsed.filter((v): v is string => typeof v === 'string'), ...localIds]),
+        );
+        writeLocalDeletedOrderIds(merged);
+        return merged;
+      }
+    }
+  } catch {
+    // Fallback to local
+  }
+  return localIds;
+}
+
+async function writeDeletedOrderIds(ids: string[]): Promise<void> {
+  const capped = Array.from(new Set(ids.filter((v) => v.trim().length > 0))).slice(0, 500);
+  writeLocalDeletedOrderIds(capped);
+  const kv = getKvConfig();
+  if (!kv) return;
+  try {
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_DELETED_ORDERS_KEY)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(JSON.stringify(capped)),
+    });
+  } catch {
+    // Local cache remains intact
+  }
+}
+
+async function recordDeletedOrderId(orderCode: string): Promise<void> {
+  const normalized = normalizeOrderLookupCode(orderCode);
+  if (!normalized) return;
+  const current = await readDeletedOrderIds();
+  const key = canonicalOrderKey(normalized);
+  const filtered = current.filter((v) => canonicalOrderKey(v) !== key);
+  await writeDeletedOrderIds([normalized, ...filtered]);
+}
+
+async function unmarkDeletedOrderId(orderCode: string): Promise<void> {
+  const normalized = normalizeOrderLookupCode(orderCode);
+  if (!normalized) return;
+  const current = await readDeletedOrderIds();
+  const key = canonicalOrderKey(normalized);
+  const filtered = current.filter((v) => canonicalOrderKey(v) !== key);
+  if (filtered.length !== current.length) {
+    await writeDeletedOrderIds(filtered);
+  }
+}
+
+export async function deleteOrderFromStore(orderCode: string): Promise<{
+  deletedId: string;
+  removedFromStore: boolean;
+}> {
+  const normalizedCode = normalizeOrderLookupCode(orderCode);
+  if (!normalizedCode) {
+    throw new Error('กรุณาระบุรหัสคำสั่งซื้อที่ต้องการลบ');
+  }
+
+  const localOrders = readLocalOrders();
+  const existingLocal = localOrders.find((o) => isOrderMatchingCode(o, normalizedCode));
+  const resolvedCode = existingLocal?.id
+    ? existingLocal.id.replace(/^#+/, '').trim()
+    : normalizedCode;
+
+  const candidateCodes = Array.from(
+    new Set([resolvedCode, `#${resolvedCode}`, normalizedCode, `#${normalizedCode}`]),
+  );
+
+  let removedFromSupabase = false;
+  const supabase = getSupabaseAdminClient();
+  if (supabase) {
+    try {
+      const {data, error} = await supabase
+        .from('orders')
+        .delete()
+        .in('order_code', candidateCodes)
+        .select('order_code');
+      if (error) {
+        if (!isSupabaseNetworkError(error.message)) {
+          throw new Error(`Supabase delete error: ${error.message}`);
+        }
+      } else if (Array.isArray(data) && data.length > 0) {
+        removedFromSupabase = true;
+      }
+
+      const pdfKeys = Array.from(
+        new Set([safePdfStorageKey(resolvedCode), safePdfStorageKey(normalizedCode)]),
+      ).map((k) => `${k}.pdf`);
+      await supabase.storage.from(SUPABASE_PDF_BUCKET).remove(pdfKeys).catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isSupabaseNetworkError(msg)) {
+        throw err;
+      }
+    }
+  }
+
+  for (const key of [safePdfStorageKey(resolvedCode), safePdfStorageKey(normalizedCode)]) {
+    getGlobalPdfMap().delete(key);
+    try {
+      const pdfFile = path.join(resolvePdfDirPath(), `${key}.pdf`);
+      if (fs.existsSync(pdfFile)) {
+        fs.unlinkSync(pdfFile);
+      }
+    } catch {
+      // Ignore file delete error
+    }
+  }
+
+  const remaining = localOrders.filter(
+    (o) => !isOrderMatchingCode(o, resolvedCode) && !isOrderMatchingCode(o, normalizedCode),
+  );
+  const removedFromLocal = remaining.length !== localOrders.length;
+  if (removedFromLocal) {
+    await writeOrders(remaining);
+  }
+
+  await recordDeletedOrderId(resolvedCode);
+  return {
+    deletedId: resolvedCode,
+    removedFromStore: removedFromSupabase || removedFromLocal,
+  };
 }
 
 export function cleanText(val: unknown, maxLen = 240, fallback = ''): string {

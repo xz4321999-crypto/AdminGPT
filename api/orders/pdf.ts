@@ -51,20 +51,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   }
 
   const providedKey = extractConnectionKey(req);
-  const hasExplicitKey = Boolean(providedKey);
-  const sameOriginAdmin = isSameOriginAdminBrowser(req);
-
-  if (hasExplicitKey) {
-    if (!verifyConnectionKey(providedKey)) {
-      sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
-      return;
-    }
-  } else if (!sameOriginAdmin) {
-    if (!isAuthConfigured()) {
-      sendJson(res, 403, {ok: false, error: 'ยังไม่ได้ตั้งค่า ADMIN_CONNECTION_KEY'});
-      return;
-    }
-    sendJson(res, 401, {ok: false, error: 'กรุณาระบุ Header x-connection-key ให้ถูกต้อง'});
+  if (providedKey && !verifyConnectionKey(providedKey)) {
+    sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
     return;
   }
 

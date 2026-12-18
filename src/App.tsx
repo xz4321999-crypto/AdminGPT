@@ -36,6 +36,35 @@ import type {AdminOrder, FulfillmentStatus, PaymentStatus} from './types/orders'
 
 const LEGACY_ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v1';
 const ORDER_HISTORY_STORAGE_KEY = 'gearpro_admin_order_history_v2';
+const DELETED_ORDER_IDS_STORAGE_KEY = 'gearpro_admin_deleted_order_ids_v1';
+
+function normalizeCodeKey(id: string): string {
+  return id.replace(/^#+/, '').trim().toLowerCase();
+}
+
+function loadDeletedOrderIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(DELETED_ORDER_IDS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDeletedOrderIds(ids: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const unique = Array.from(new Set(ids)).slice(0, 500);
+    window.localStorage.setItem(DELETED_ORDER_IDS_STORAGE_KEY, JSON.stringify(unique));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function loadSavedOrderHistory(): AdminOrder[] {
   if (typeof window === 'undefined') return INITIAL_ADMIN_ORDERS;
@@ -45,7 +74,10 @@ function loadSavedOrderHistory(): AdminOrder[] {
     if (!raw) return INITIAL_ADMIN_ORDERS;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed as AdminOrder[];
+      const deletedSet = new Set(loadDeletedOrderIds().map(normalizeCodeKey));
+      return (parsed as AdminOrder[]).filter(
+        (o) => o && typeof o.id === 'string' && !deletedSet.has(normalizeCodeKey(o.id)),
+      );
     }
   } catch {
     // Ignore storage read errors
@@ -187,6 +219,8 @@ export default function App() {
   const [isDraggingPdf, setIsDraggingPdf] = useState(false);
   const [expandedNotesOrderIds, setExpandedNotesOrderIds] = useState<Record<string, boolean>>({});
   const [updatingOrderIds, setUpdatingOrderIds] = useState<Record<string, boolean>>({});
+  const [pendingDeleteOrder, setPendingDeleteOrder] = useState<AdminOrder | null>(null);
+  const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
   const [toastAlert, setToastAlert] = useState<{
     id: number;
     tone: 'success' | 'error';
@@ -199,6 +233,7 @@ export default function App() {
   } | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const knownOrderIdsRef = useRef<Set<string>>(new Set(loadSavedOrderHistory().map((o) => o.id)));
+  const deletedOrderIdsRef = useRef<Set<string>>(new Set(loadDeletedOrderIds().map(normalizeCodeKey)));
   const hasCompletedInitialFetchRef = useRef(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus>({
     configured: true,
@@ -262,7 +297,7 @@ export default function App() {
   const fetchOrdersFromServer = useCallback(async (showSpinner = false) => {
     if (showSpinner) setIsSyncing(true);
     try {
-      const res = await fetch('/api/orders');
+      const res = await fetch('/api/orders', {cache: 'no-store'});
       if (!res.ok) {
         if (showSpinner) {
           setIncomingBanner({
@@ -273,8 +308,27 @@ export default function App() {
         return;
       }
       const data = await res.json();
+      if (Array.isArray(data.deletedOrderIds)) {
+        const nextDeleted = new Set(deletedOrderIdsRef.current);
+        for (const id of data.deletedOrderIds as string[]) {
+          if (typeof id === 'string' && id.trim()) {
+            nextDeleted.add(normalizeCodeKey(id));
+          }
+        }
+        // Any active order currently returned by server supersedes old tombstones if re-created
+        if (Array.isArray(data.orders)) {
+          for (const o of data.orders as AdminOrder[]) {
+            if (o?.id) nextDeleted.delete(normalizeCodeKey(o.id));
+          }
+        }
+        deletedOrderIdsRef.current = nextDeleted;
+        saveDeletedOrderIds(Array.from(nextDeleted));
+      }
+
       if (Array.isArray(data.orders)) {
-        const incoming = data.orders as AdminOrder[];
+        const incoming = (data.orders as AdminOrder[]).filter(
+          (o) => o?.id && !deletedOrderIdsRef.current.has(normalizeCodeKey(o.id)),
+        );
         if (hasCompletedInitialFetchRef.current) {
           const newlyArrived = incoming.filter((o) => o?.id && !knownOrderIdsRef.current.has(o.id));
           if (newlyArrived.length > 0) {
@@ -295,7 +349,12 @@ export default function App() {
           if (o?.id) knownOrderIdsRef.current.add(o.id);
         }
         hasCompletedInitialFetchRef.current = true;
-        setOrders((prev) => mergeOrderHistory(incoming, prev));
+        setOrders((prev) =>
+          mergeOrderHistory(
+            incoming,
+            prev.filter((o) => o?.id && !deletedOrderIdsRef.current.has(normalizeCodeKey(o.id))),
+          ),
+        );
       }
     } catch {
       if (showSpinner) {
@@ -697,21 +756,31 @@ export default function App() {
   };
 
   const summary = useMemo(() => {
-    const paidOrders = orders.filter((o) => o.paymentStatus === 'paid');
-    const pendingOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'pending');
-    const shippingOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'shipping');
-    const deliveredOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'delivered');
-    const cancelledOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'cancelled');
+    const activeOrders = orders.filter((o) => getEffectiveFulfillmentStatus(o) !== 'cancelled');
+    const paidOrders = activeOrders.filter((o) => o.paymentStatus === 'paid');
+    const pendingOrders = activeOrders.filter((o) => getEffectiveFulfillmentStatus(o) === 'pending');
+    const shippingOrders = activeOrders.filter((o) => getEffectiveFulfillmentStatus(o) === 'shipping');
+    const deliveredOrders = activeOrders.filter((o) => getEffectiveFulfillmentStatus(o) === 'delivered');
+    const cancelledOrders = sortOrdersNewestFirst(
+      orders.filter((o) => getEffectiveFulfillmentStatus(o) === 'cancelled'),
+    );
     const totalRevenue = paidOrders.reduce((sum, o) => sum + calcOrderTotal(o), 0);
-    const webOrdersCount = orders.filter((o) => o.source === 'gg-six-sepia.vercel.app').length;
+    const webOrdersCount = activeOrders.filter((o) => o.source === 'gg-six-sepia.vercel.app').length;
+    const cancelledItemCount = cancelledOrders.reduce(
+      (sum, o) => sum + o.items.reduce((itemSum, item) => itemSum + item.quantity, 0),
+      0,
+    );
     return {
       totalRevenue,
       totalCount: orders.length,
+      activeCount: activeOrders.length,
       paidCount: paidOrders.length,
       pendingCount: pendingOrders.length,
       shippingCount: shippingOrders.length,
       deliveredCount: deliveredOrders.length,
       cancelledCount: cancelledOrders.length,
+      cancelledItemCount,
+      cancelledOrders,
       webOrdersCount,
     };
   }, [orders]);
@@ -756,10 +825,13 @@ export default function App() {
   const filteredOrders = useMemo(() => {
     const matched = orders.filter((order) => {
       const effectiveFulfillment = getEffectiveFulfillmentStatus(order);
-      if (statusFilter === 'paid') {
-        if (order.paymentStatus !== 'paid') return false;
-      } else if (statusFilter !== 'all') {
-        if (effectiveFulfillment !== statusFilter) return false;
+      if (statusFilter === 'all') {
+        // Cancelled orders/product codes are removed from the main active list into "สินค้าที่ยกเลิก"
+        if (effectiveFulfillment === 'cancelled') return false;
+      } else if (statusFilter === 'paid') {
+        if (order.paymentStatus !== 'paid' || effectiveFulfillment === 'cancelled') return false;
+      } else if (effectiveFulfillment !== statusFilter) {
+        return false;
       }
       if (sourceFilter === 'web' && order.source !== 'gg-six-sepia.vercel.app') return false;
       return matchesSearchQuery(order, searchQuery);
@@ -883,13 +955,18 @@ export default function App() {
         minute: '2-digit',
         second: '2-digit',
       });
+      const isMovedToCancelled = patch.fulfillmentStatus === 'cancelled';
       setToastAlert({
         id: Date.now(),
         tone: 'success',
-        title: 'อัปเดตสถานะออเดอร์สำเร็จ',
-        message: `#${orderId} เปลี่ยนเป็น "${confirmedLabel}" แล้ว (${formattedTime})${
-          data.webhook?.sent ? ' · แจ้งเว็บหลักสำเร็จ' : ''
-        }`,
+        title: isMovedToCancelled ? 'ย้ายเข้าหมวดสินค้าที่ยกเลิกแล้ว' : 'อัปเดตสถานะออเดอร์สำเร็จ',
+        message: isMovedToCancelled
+          ? `นำรหัส #${orderId.replace(/^#+/, '')} ออกจากรายการหลักและเก็บในหมวด "สินค้าที่ยกเลิก" แล้ว (${formattedTime})${
+              data.webhook?.sent ? ' · แจ้งเว็บหลักสำเร็จ' : ''
+            }`
+          : `#${orderId} เปลี่ยนเป็น "${confirmedLabel}" แล้ว (${formattedTime})${
+              data.webhook?.sent ? ' · แจ้งเว็บหลักสำเร็จ' : ''
+            }`,
       });
     } catch {
       setToastAlert({
@@ -907,6 +984,54 @@ export default function App() {
     await handleUpdateOrderStatus(orderId, {
       paymentStatus: 'paid',
     });
+  };
+
+  const handleConfirmDeleteOrder = async () => {
+    if (!pendingDeleteOrder) return;
+    const target = pendingDeleteOrder;
+    const targetKey = normalizeCodeKey(target.id);
+    setDeletingOrderId(target.id);
+
+    deletedOrderIdsRef.current.add(targetKey);
+    saveDeletedOrderIds(Array.from(deletedOrderIdsRef.current));
+    setOrders((prev) => prev.filter((o) => normalizeCodeKey(o.id) !== targetKey));
+    setSelectedOrderForReceipt((prev) =>
+      prev && normalizeCodeKey(prev.id) === targetKey ? null : prev,
+    );
+    setPendingDeleteOrder(null);
+
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(target.id)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {error?: string};
+        setToastAlert({
+          id: Date.now(),
+          tone: 'error',
+          title: 'ลบรายการไม่สำเร็จจากเซิร์ฟเวอร์',
+          message:
+            data.error || `นำ #${target.id.replace(/^#+/, '')} ออกจากหน้าจอแล้ว แต่ไม่สามารถลบจากฐานข้อมูลกลางได้`,
+        });
+        return;
+      }
+
+      setToastAlert({
+        id: Date.now(),
+        tone: 'success',
+        title: 'ลบคำสั่งซื้อออกจากประวัติแล้ว',
+        message: `ลบรายการ #${target.id.replace(/^#+/, '')} (${target.customerName}) เรียบร้อยแล้ว`,
+      });
+    } catch {
+      setToastAlert({
+        id: Date.now(),
+        tone: 'error',
+        title: 'เกิดข้อผิดพลาดในการเชื่อมต่อ',
+        message: `นำ #${target.id.replace(/^#+/, '')} ออกจากหน้าจอชั่วคราว แต่เชื่อมต่อฐานข้อมูลไม่สำเร็จ`,
+      });
+    } finally {
+      setDeletingOrderId(null);
+    }
   };
 
   const toggleOrderNotes = (orderId: string) => {
@@ -1131,6 +1256,15 @@ export default function App() {
             >
               จัดส่งสำเร็จ
             </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('cancelled')}
+              className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                statusFilter === 'cancelled' ? 'text-[#d946ef]' : 'text-[#CBD5E1] hover:text-white'
+              }`}
+            >
+              สินค้าที่ยกเลิก{summary.cancelledCount > 0 ? ` (${summary.cancelledCount})` : ''}
+            </button>
             <a
               href={STORE_IDENTITY.website}
               target="_blank"
@@ -1273,13 +1407,17 @@ export default function App() {
 
           <div className="p-5 rounded-xl bg-[#132942] border border-[#f0b940]/30 space-y-2">
             <div className="flex items-center justify-between text-xs text-[#CBD5E1]">
-              <span>จำนวนคำสั่งซื้อทั้งหมด</span>
+              <span>จำนวนคำสั่งซื้อ (ใช้งานอยู่)</span>
               <ShoppingBag className="w-4 h-4 text-[#00e5ff]" />
             </div>
             <div className="text-2xl sm:text-3xl font-mono tabular-nums font-bold text-white">
-              {summary.totalCount} รายการ
+              {summary.activeCount} รายการ
             </div>
-            <div className="text-xs text-[#CBD5E1]">อุปกรณ์เสริมและเกมมิ่งเกียร์</div>
+            <div className="text-xs text-[#CBD5E1]">
+              {summary.cancelledCount > 0
+                ? `แยกเก็บในหมวดสินค้าที่ยกเลิก ${summary.cancelledCount} รายการ`
+                : 'อุปกรณ์เสริมและเกมมิ่งเกียร์'}
+            </div>
           </div>
 
           <div className="p-5 rounded-xl bg-[#132942] border border-[#00e5ff]/40 space-y-2">
@@ -1317,13 +1455,18 @@ export default function App() {
           <div className="h-[2px] w-full rgb-hairline-top opacity-90" />
           <div className="px-5 pt-5 pb-3 border-b border-[#f0b940]/15 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-lg font-bold text-white">ประวัติการสั่งซื้อ</h2>
+              <h2 className="text-lg font-bold text-white">
+                {statusFilter === 'cancelled' ? 'หมวดสินค้าที่ยกเลิก' : 'ประวัติการสั่งซื้อ'}
+              </h2>
               <p className="text-xs text-[#CBD5E1]">
-                เก็บและจัดเรียงคำสั่งซื้อจากหน้าร้าน gg-six-sepia.vercel.app และคำสั่งซื้อทั้งหมดตามเวลาล่าสุด
+                {statusFilter === 'cancelled'
+                  ? 'รหัสสินค้าและคำสั่งซื้อที่ถูกยกเลิก จะถูกย้ายออกจากรายการหลักมาเก็บแยกไว้ในหมวดนี้ถาวร'
+                  : 'เก็บและจัดเรียงคำสั่งซื้อที่ใช้งานอยู่จากหน้าร้าน gg-six-sepia.vercel.app (รายการที่ยกเลิกจะถูกแยกไปหมวดสินค้าที่ยกเลิก)'}
               </p>
             </div>
             <span className="text-xs font-mono text-[#00e5ff]">
-              แสดง {filteredOrders.length} จาก {orders.length} รายการ
+              แสดง {filteredOrders.length} จาก{' '}
+              {statusFilter === 'cancelled' ? summary.cancelledCount : summary.activeCount} รายการ
             </span>
           </div>
           <div className="p-5 border-b border-[#f0b940]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1342,12 +1485,12 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-lg bg-[#091522] border border-[#f0b940]/25">
                 {(
                   [
-                    {id: 'all', label: `ทั้งหมด (${orders.length})`},
+                    {id: 'all', label: `ทั้งหมด (${summary.activeCount})`},
                     {id: 'pending', label: `รอดำเนินการ (${summary.pendingCount})`},
                     {id: 'shipping', label: `กำลังจัดส่ง (${summary.shippingCount})`},
                     {id: 'delivered', label: `จัดส่งสำเร็จ (${summary.deliveredCount})`},
                     {id: 'paid', label: `ชำระเงินแล้ว (${summary.paidCount})`},
-                    {id: 'cancelled', label: `ยกเลิก (${summary.cancelledCount})`},
+                    {id: 'cancelled', label: `สินค้าที่ยกเลิก (${summary.cancelledCount})`},
                   ] as const
                 ).map((tab) => (
                   <button
@@ -1356,8 +1499,12 @@ export default function App() {
                     onClick={() => setStatusFilter(tab.id)}
                     className={`px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       statusFilter === tab.id
-                        ? 'bg-[#f0b940] text-[#091522] font-bold'
-                        : 'text-[#CBD5E1] hover:text-white'
+                        ? tab.id === 'cancelled'
+                          ? 'bg-[#d946ef] text-white font-bold'
+                          : 'bg-[#f0b940] text-[#091522] font-bold'
+                        : tab.id === 'cancelled'
+                          ? 'text-[#f0abfc] hover:text-white'
+                          : 'text-[#CBD5E1] hover:text-white'
                     }`}
                   >
                     {tab.label}
@@ -1413,6 +1560,23 @@ export default function App() {
                     สร้างคำสั่งซื้อใหม่
                   </button>
                 </div>
+              </div>
+            ) : !searchQuery.trim() && statusFilter === 'all' && summary.activeCount === 0 && summary.cancelledCount > 0 ? (
+              <div className="p-10 sm:p-12 text-center space-y-3">
+                <p className="text-base font-semibold text-white">
+                  ไม่มีรายการคำสั่งซื้อที่ใช้งานอยู่ในตารางหลัก
+                </p>
+                <p className="text-xs text-[#CBD5E1]">
+                  คำสั่งซื้อที่ถูกยกเลิกทั้งหมด ({summary.cancelledCount} รายการ) ถูกแยกไปเก็บในหมวด{' '}
+                  <span className="text-[#f0abfc] font-semibold">สินค้าที่ยกเลิก</span> ด้านล่างแล้ว
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter('cancelled')}
+                  className="px-4 py-2 rounded-md bg-[#d946ef] text-white text-xs font-bold cursor-pointer"
+                >
+                  เปิดดูหมวดสินค้าที่ยกเลิก ({summary.cancelledCount})
+                </button>
               </div>
             ) : (
               <div className="p-10 sm:p-12 text-center space-y-4">
@@ -1679,14 +1843,26 @@ export default function App() {
                           </td>
 
                           <td className="py-4 px-5 align-top text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedOrderForReceipt(order)}
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
-                            >
-                              <FileText className="w-3.5 h-3.5" />
-                              <span>{orderHasPdf ? 'ดู / พิมพ์ใบเสร็จ (PDF)' : 'ดู / พิมพ์ใบเสร็จ'}</span>
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedOrderForReceipt(order)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold hover:bg-[#f5cc6d] hover:shadow-[0_0_12px_rgba(0,229,255,0.35)] transition-all cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <FileText className="w-3.5 h-3.5" />
+                                <span>{orderHasPdf ? 'ดู / พิมพ์ใบเสร็จ (PDF)' : 'ดู / พิมพ์ใบเสร็จ'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPendingDeleteOrder(order)}
+                                disabled={deletingOrderId === order.id}
+                                aria-label={`ลบคำสั่งซื้อ #${order.id.replace(/^#+/, '')}`}
+                                title="ลบรายการนี้"
+                                className="inline-flex items-center justify-center w-8 h-8 rounded-md border border-[#d946ef]/45 bg-[#091522]/70 text-[#f0abfc] hover:bg-[#d946ef]/20 hover:border-[#d946ef] hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1848,14 +2024,26 @@ export default function App() {
 
                         <div className="flex flex-col items-end gap-2">
                           {renderStatusActions(order)}
-                          <button
-                            type="button"
-                            onClick={() => setSelectedOrderForReceipt(order)}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            <FileText className="w-3.5 h-3.5" />
-                            <span>{orderHasPdf ? 'ดู / พิมพ์ใบเสร็จ (PDF)' : 'ดู / พิมพ์ใบเสร็จ'}</span>
-                          </button>
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedOrderForReceipt(order)}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#f0b940] text-[#091522] text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                              <span>{orderHasPdf ? 'ดู / พิมพ์ใบเสร็จ (PDF)' : 'ดู / พิมพ์ใบเสร็จ'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingDeleteOrder(order)}
+                              disabled={deletingOrderId === order.id}
+                              aria-label={`ลบคำสั่งซื้อ #${order.id.replace(/^#+/, '')}`}
+                              title="ลบรายการนี้"
+                              className="inline-flex items-center justify-center w-8 h-8 rounded-md border border-[#d946ef]/45 bg-[#091522]/70 text-[#f0abfc] hover:bg-[#d946ef]/20 hover:border-[#d946ef] hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -1865,6 +2053,126 @@ export default function App() {
             </>
           )}
         </section>
+
+        {/* Dedicated Cancelled Category Section ("หมวดสินค้าที่ยกเลิก") */}
+        {summary.cancelledCount > 0 && statusFilter !== 'cancelled' && (
+          <section
+            aria-label="หมวดสินค้าที่ยกเลิก"
+            className="rounded-xl bg-[#132942] border border-[#d946ef]/45 overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-[#d946ef]/25 bg-[#091522]/55 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <XCircle className="w-5 h-5 text-[#d946ef] shrink-0" />
+                <div>
+                  <h2 className="text-base sm:text-lg font-bold text-white">
+                    หมวดสินค้าที่ยกเลิก ({summary.cancelledCount} คำสั่งซื้อ · {summary.cancelledItemCount} ชิ้น)
+                  </h2>
+                  <p className="text-xs text-[#CBD5E1]">
+                    สินค้าและรหัสคำสั่งซื้อที่ถูกยกเลิก จะถูกนำออกจากรายการหลักและแยกเก็บไว้ในหมวดนี้ถาวร
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('cancelled')}
+                className="px-3.5 py-1.5 rounded-md border border-[#d946ef]/60 bg-[#d946ef]/15 text-[#f5d0fe] text-xs font-semibold hover:bg-[#d946ef]/25 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                เปิดดูเฉพาะหมวดสินค้าที่ยกเลิก
+              </button>
+            </div>
+
+            <div className="divide-y divide-[#d946ef]/15">
+              {summary.cancelledOrders.map((order) => {
+                const isUpdating = Boolean(updatingOrderIds[order.id]);
+                const total = calcOrderTotal(order);
+                return (
+                  <div
+                    key={`cancelled-${order.id}`}
+                    className="p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-[#091522]/35 transition-colors"
+                  >
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-bold text-[#f5d0fe]">
+                          #{order.id.replace(/^#/, '')}
+                        </span>
+                        <span className="text-xs text-[#CBD5E1]">· {order.customerName}</span>
+                        <span className="text-xs font-mono text-[#94a3b8]">({order.customerPhone})</span>
+                        {order.updatedAt && !Number.isNaN(Date.parse(order.updatedAt)) && (
+                          <span className="text-[11px] font-mono text-[#d946ef]/90">
+                            ยกเลิกเมื่อ{' '}
+                            {new Date(order.updatedAt).toLocaleTimeString('th-TH', {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {order.items.map((item, idx) => (
+                          <div
+                            key={`cancelled-item-${order.id}-${item.sku}-${idx}`}
+                            className="px-2.5 py-1 rounded bg-[#091522] border border-[#d946ef]/30 text-xs flex items-center gap-2"
+                          >
+                            <span className="font-mono text-[#f0b940] font-semibold">
+                              [{item.sku}]
+                            </span>
+                            <span className="text-white/90">{item.name}</span>
+                            {item.option && (
+                              <span className="text-[#00e5ff] text-[11px]">({item.option})</span>
+                            )}
+                            <span className="font-mono text-[#CBD5E1]">
+                              x{item.quantity} · ฿{(item.unitPriceTHB * item.quantity).toLocaleString()}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <span className="font-mono text-sm font-bold text-[#d946ef] mr-2">
+                        ฿{total.toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isUpdating}
+                        onClick={() =>
+                          handleUpdateOrderStatus(order.id, {
+                            fulfillmentStatus: 'pending',
+                            paymentStatus: 'pending',
+                            orderStatusText: 'รอดำเนินการ',
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-md border border-[#00e5ff]/50 bg-[#00e5ff]/10 text-[#00e5ff] text-xs font-semibold hover:bg-[#00e5ff]/20 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                      >
+                        กู้คืนเป็นรอดำเนินการ
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedOrderForReceipt(order)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-[#f0b940]/45 text-[#f0b940] text-xs font-semibold hover:bg-[#f0b940]/15 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>ดูใบเสร็จ</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingDeleteOrder(order)}
+                        disabled={deletingOrderId === order.id}
+                        aria-label={`ลบคำสั่งซื้อ #${order.id.replace(/^#+/, '')}`}
+                        title="ลบรายการนี้"
+                        className="inline-flex items-center justify-center w-8 h-8 rounded-md border border-[#d946ef]/45 bg-[#091522]/70 text-[#f0abfc] hover:bg-[#d946ef]/20 hover:border-[#d946ef] hover:text-white transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </main>
 
       {/* Quiet Footer */}
@@ -1940,6 +2248,68 @@ export default function App() {
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* Manual Single-Order Delete Confirmation Dialog */}
+      {pendingDeleteOrder && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-order-dialog-title"
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-md rounded-xl bg-[#132942] border border-[#d946ef]/60 shadow-2xl p-5 sm:p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <XCircle className="w-5 h-5 text-[#d946ef] shrink-0" />
+                <h3 id="delete-order-dialog-title" className="text-base font-bold text-white">
+                  ยืนยันลบคำสั่งซื้อออกจากประวัติ
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingDeleteOrder(null)}
+                aria-label="ปิดหน้าต่างยืนยัน"
+                className="text-[#CBD5E1] hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-lg bg-[#091522] border border-[#f0b940]/25 space-y-1 text-xs">
+              <div className="font-mono font-bold text-[#f0b940]">
+                รหัสคำสั่งซื้อ: #{pendingDeleteOrder.id.replace(/^#+/, '')}
+              </div>
+              <div className="text-white font-medium">{pendingDeleteOrder.customerName}</div>
+              <div className="text-[#CBD5E1]">
+                ยอดรวม ฿{calcOrderTotal(pendingDeleteOrder).toLocaleString()} ·{' '}
+                {pendingDeleteOrder.items.length} รายการสินค้า
+              </div>
+            </div>
+
+            <p className="text-xs text-[#CBD5E1] leading-relaxed">
+              ระบบจะลบเฉพาะรายการคำสั่งซื้อนี้ตามที่คุณเลือก (ประวัติคำสั่งซื้ออื่นของลูกค้าทั้งหมดยังคงถูกเก็บไว้ถาวรทั้งในคอมพิวเตอร์และโทรศัพท์)
+            </p>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteOrder(null)}
+                className="px-4 py-2 rounded-md border border-[#CBD5E1]/30 text-xs font-medium text-[#CBD5E1] hover:text-white cursor-pointer"
+              >
+                ยกเลิก
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteOrder}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#d946ef] text-white text-xs font-bold hover:bg-[#c026d3] transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>ยืนยันลบรายการนี้</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

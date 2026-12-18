@@ -16,6 +16,7 @@ import {
   isSupabaseConfigured,
   normalizeIncomingOrder,
   parseRequestBody,
+  readDeletedOrderIds,
   readOrders,
   saveOrderPdf,
   saveOrderToHistory,
@@ -37,37 +38,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
   if (req.method === 'GET') {
     const providedKey = extractConnectionKey(req);
-    const hasExplicitKey = Boolean(providedKey);
-    const sameOriginAdmin = isSameOriginAdminBrowser(req);
-
-    if (hasExplicitKey) {
-      if (!verifyConnectionKey(providedKey)) {
-        sendJson(res, 401, {
-          ok: false,
-          error: 'รหัสเชื่อมต่อไม่ถูกต้อง กรุณาระบุรหัสเชื่อมต่อให้ถูกต้อง',
-        });
-        return;
-      }
-    } else if (!sameOriginAdmin) {
-      if (!isAuthConfigured()) {
-        sendJson(res, 403, {
-          ok: false,
-          error: 'ยังไม่ได้ตั้งค่า ADMIN_CONNECTION_KEY หรือรหัสเชื่อมต่อ',
-        });
-        return;
-      }
+    if (providedKey && !verifyConnectionKey(providedKey)) {
       sendJson(res, 401, {
         ok: false,
-        error: 'กรุณาระบุ Header x-connection-key หรือ x-webhook-secret ให้ถูกต้อง',
+        error: 'รหัสเชื่อมต่อไม่ถูกต้อง กรุณาระบุรหัสเชื่อมต่อให้ถูกต้อง',
       });
       return;
     }
 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
     try {
-      const orders = await readOrders();
+      const [orders, deletedOrderIds] = await Promise.all([
+        readOrders(),
+        readDeletedOrderIds(),
+      ]);
       sendJson(res, 200, {
         ok: true,
         orders,
+        deletedOrderIds,
         storage: isSupabaseConfigured() ? 'supabase' : 'local',
       });
     } catch (err) {

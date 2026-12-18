@@ -7,6 +7,7 @@ import ordersHandler from './api/orders.ts';
 import clearOrdersHandler from './api/orders/clear.ts';
 import importPdfHandler from './api/orders/import-pdf.ts';
 import orderPdfHandler from './api/orders/pdf.ts';
+import singleOrderHandler from './api/orders/[id].ts';
 import orderStatusHandler from './api/orders/[id]/status.ts';
 import receiptHandler from './api/receipt.ts';
 
@@ -38,20 +39,28 @@ async function startServer() {
     void clearOrdersHandler(req, res);
   });
 
-  app.all('/api/orders', (req: Request, res: Response) => {
-    void ordersHandler(req, res);
-  });
-
-  app.all('/api/receipt', (req: Request, res: Response) => {
-    void receiptHandler(req, res);
-  });
-
   app.all('/api/orders/:id/status', (req: Request, res: Response) => {
     const reqWithQuery = req as Request & {
       query: Record<string, string | string[] | undefined>;
     };
     reqWithQuery.query = {...reqWithQuery.query, id: req.params.id};
     void orderStatusHandler(reqWithQuery, res);
+  });
+
+  app.all('/api/orders/:id', (req: Request, res: Response) => {
+    const reqWithQuery = req as Request & {
+      query: Record<string, string | string[] | undefined>;
+    };
+    reqWithQuery.query = {...reqWithQuery.query, id: req.params.id};
+    void singleOrderHandler(reqWithQuery, res);
+  });
+
+  app.all('/api/orders', (req: Request, res: Response) => {
+    void ordersHandler(req, res);
+  });
+
+  app.all('/api/receipt', (req: Request, res: Response) => {
+    void receiptHandler(req, res);
   });
 
   if (process.env.NODE_ENV !== 'production') {
