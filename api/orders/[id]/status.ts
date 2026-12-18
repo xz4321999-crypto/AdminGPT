@@ -1,9 +1,11 @@
 import {
   applyCorsHeaders,
   cleanText,
+  deleteOrderByIdOrCode,
   extractConnectionKey,
   getFulfillmentStatusLabel,
   isSameHostOrigin,
+  isSameOriginAdminBrowser,
   normalizeFulfillmentStatus,
   normalizeIncomingOrder,
   normalizeOrderLookupCode,
@@ -44,7 +46,7 @@ function isKnownFulfillmentInput(val: unknown): boolean {
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
-  applyCorsHeaders(req, res, 'PATCH, OPTIONS');
+  applyCorsHeaders(req, res, 'PATCH, DELETE, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
@@ -52,24 +54,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  if (req.method !== 'PATCH') {
+  if (req.method !== 'PATCH' && req.method !== 'DELETE') {
     sendJson(res, 405, {ok: false, error: 'Method Not Allowed'});
     return;
   }
 
-  if (!isSameHostOrigin(req)) {
-    const provided = extractConnectionKey(req);
-    if (!verifyConnectionKey(provided)) {
-      sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
+  const headerKey = extractConnectionKey(req);
+  if (headerKey && !verifyConnectionKey(headerKey)) {
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Unauthorized: รหัสเชื่อมต่อหรือ x-webhook-secret ไม่ถูกต้อง',
+    });
+    return;
+  }
+
+  let body: unknown = {};
+  try {
+    body = await parseRequestBody(req);
+  } catch {
+    if (req.method === 'DELETE') {
+      body = {};
+    } else {
+      sendJson(res, 400, {ok: false, error: 'รูปแบบข้อมูล JSON ไม่ถูกต้อง'});
       return;
     }
   }
 
-  let body: unknown;
-  try {
-    body = await parseRequestBody(req);
-  } catch {
-    sendJson(res, 400, {ok: false, error: 'รูปแบบข้อมูล JSON ไม่ถูกต้อง'});
+  // 1. Verify x-webhook-secret / x-connection-key matches configured WEBHOOK_SECRET (unless trusted same-origin admin UI without secret header)
+  const providedKey = headerKey || extractConnectionKey(req, body);
+  if (providedKey) {
+    if (!verifyConnectionKey(providedKey)) {
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Unauthorized: รหัสเชื่อมต่อหรือ x-webhook-secret ไม่ถูกต้อง',
+      });
+      return;
+    }
+  } else if (!isSameOriginAdminBrowser(req) && !isSameHostOrigin(req)) {
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Unauthorized: กรุณาระบุ header x-webhook-secret หรือ x-connection-key ให้ถูกต้อง',
+    });
     return;
   }
 
@@ -77,6 +102,43 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   const rawId = req.query?.id ?? rec.order_id ?? rec.orderId ?? rec.order_code;
   const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
   const targetId = normalizeOrderLookupCode(idValue);
+
+  if (!targetId) {
+    sendJson(res, 400, {ok: false, error: 'กรุณาระบุรหัสคำสั่งซื้อ'});
+    return;
+  }
+
+  // 2. When receiving delete command or customer delete/cancellation delete instruction, remove order from DB
+  const rawStatusLower = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
+  const shouldDeleteOrder =
+    req.method === 'DELETE' ||
+    rec.action === 'delete' ||
+    rec.deleted === true ||
+    rec.deleted === 'true' ||
+    rec.deletedByCustomer === true ||
+    rec.cancelledByCustomer === true ||
+    rawStatusLower === 'deleted' ||
+    ((rec.actor === 'customer' || rec.source === 'customer') &&
+      (rawStatusLower === 'cancelled' || rawStatusLower === 'canceled'));
+
+  if (shouldDeleteOrder) {
+    try {
+      const result = await deleteOrderByIdOrCode(targetId);
+      sendJson(res, 200, {
+        ok: true,
+        success: true,
+        deleted: true,
+        orderId: result.deletedId,
+        deletedId: result.deletedId,
+        removedFromStore: result.removedFromStore,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'ไม่สามารถลบคำสั่งซื้อออกจากฐานข้อมูลได้';
+      sendJson(res, 500, {ok: false, error: message});
+    }
+    return;
+  }
+
   const rawPaymentStatus = rec.paymentStatus ?? rec.payment_status;
   const rawFulfillmentInput = rec.fulfillmentStatus ?? rec.fulfillment_status ?? rec.status;
   const rawStatusText = cleanText(rec.orderStatusText ?? rec.order_status_text, 100);

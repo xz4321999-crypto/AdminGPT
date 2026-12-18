@@ -1,11 +1,12 @@
 import {
   applyCorsHeaders,
-  deleteOrderFromStore,
+  deleteOrderByIdOrCode,
   extractConnectionKey,
   getOrderByCode,
   isSameHostOrigin,
   isSameOriginAdminBrowser,
   normalizeOrderLookupCode,
+  parseRequestBody,
   sendJson,
   verifyConnectionKey,
   type VercelRequest,
@@ -13,7 +14,7 @@ import {
 } from '../_lib/orderCore.ts';
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
-  applyCorsHeaders(req, res, 'GET, DELETE, OPTIONS');
+  applyCorsHeaders(req, res, 'GET, PATCH, DELETE, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
@@ -21,26 +22,62 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  if (req.method !== 'GET' && req.method !== 'DELETE') {
+  if (req.method !== 'GET' && req.method !== 'DELETE' && req.method !== 'PATCH') {
     sendJson(res, 405, {ok: false, error: 'Method Not Allowed'});
     return;
   }
 
-  const provided = extractConnectionKey(req);
-  if (provided && !verifyConnectionKey(provided)) {
-    sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
+  const headerKey = extractConnectionKey(req);
+  if (headerKey && !verifyConnectionKey(headerKey)) {
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Unauthorized: รหัสเชื่อมต่อหรือ x-webhook-secret ไม่ถูกต้อง',
+    });
     return;
   }
 
-  if (req.method === 'DELETE') {
+  let body: unknown = {};
+  if (req.method === 'DELETE' || req.method === 'PATCH') {
+    try {
+      body = await parseRequestBody(req);
+    } catch {
+      if (req.method === 'DELETE') {
+        body = {};
+      } else {
+        sendJson(res, 400, {ok: false, error: 'รูปแบบข้อมูล JSON ไม่ถูกต้อง'});
+        return;
+      }
+    }
+  }
+
+  const provided = headerKey || extractConnectionKey(req, body);
+  if (provided && !verifyConnectionKey(provided)) {
+    sendJson(res, 401, {
+      ok: false,
+      error: 'Unauthorized: รหัสเชื่อมต่อหรือ x-webhook-secret ไม่ถูกต้อง',
+    });
+    return;
+  }
+
+  if (req.method === 'DELETE' || req.method === 'PATCH') {
     const sameOriginAdmin = isSameOriginAdminBrowser(req) || isSameHostOrigin(req);
     if (!sameOriginAdmin && !provided) {
-      sendJson(res, 401, {ok: false, error: 'รหัสเชื่อมต่อไม่ถูกต้อง'});
+      sendJson(res, 401, {
+        ok: false,
+        error: 'Unauthorized: กรุณาระบุ header x-webhook-secret หรือ x-connection-key ให้ถูกต้อง',
+      });
       return;
     }
   }
 
-  const rawId = req.query?.id ?? req.query?.order_code ?? req.query?.orderCode;
+  const rec = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const rawId =
+    req.query?.id ??
+    req.query?.order_code ??
+    req.query?.orderCode ??
+    rec.order_id ??
+    rec.orderId ??
+    rec.order_code;
   const idValue = Array.isArray(rawId) ? rawId[0] : rawId;
   const targetId = normalizeOrderLookupCode(idValue);
 
@@ -68,11 +105,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
+  if (req.method === 'PATCH' && rec.action !== 'delete' && rec.deleted !== true && rec.deleted !== 'true') {
+    sendJson(res, 400, {ok: false, error: 'สำหรับการอัปเดตสถานะกรุณาใช้ /api/orders/[id]/status หรือส่ง action: "delete"'});
+    return;
+  }
+
   try {
-    const result = await deleteOrderFromStore(targetId);
+    const result = await deleteOrderByIdOrCode(targetId);
     sendJson(res, 200, {
       ok: true,
       success: true,
+      deleted: true,
+      orderId: result.deletedId,
       deletedId: result.deletedId,
       removedFromStore: result.removedFromStore,
     });

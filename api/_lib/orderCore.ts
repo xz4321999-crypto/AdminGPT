@@ -1458,9 +1458,11 @@ export async function deleteOrderFromStore(orderCode: string): Promise<{
 
   const localOrders = readLocalOrders();
   const existingLocal = localOrders.find((o) => isOrderMatchingCode(o, normalizedCode));
-  const resolvedCode = existingLocal?.id
-    ? existingLocal.id.replace(/^#+/, '').trim()
-    : normalizedCode;
+  const existingViaLookup = !existingLocal ? await getOrderByCode(normalizedCode).catch(() => null) : null;
+  const resolvedCode =
+    existingLocal?.id?.replace(/^#+/, '').trim() ||
+    existingViaLookup?.id?.replace(/^#+/, '').trim() ||
+    normalizedCode;
 
   const candidateCodes = Array.from(
     new Set([resolvedCode, `#${resolvedCode}`, normalizedCode, `#${normalizedCode}`]),
@@ -1481,6 +1483,17 @@ export async function deleteOrderFromStore(orderCode: string): Promise<{
         }
       } else if (Array.isArray(data) && data.length > 0) {
         removedFromSupabase = true;
+      }
+
+      if (!removedFromSupabase) {
+        const {data: idData, error: idError} = await supabase
+          .from('orders')
+          .delete()
+          .eq('id', resolvedCode)
+          .select('order_code');
+        if (!idError && Array.isArray(idData) && idData.length > 0) {
+          removedFromSupabase = true;
+        }
       }
 
       const pdfKeys = Array.from(
@@ -1521,6 +1534,8 @@ export async function deleteOrderFromStore(orderCode: string): Promise<{
     removedFromStore: removedFromSupabase || removedFromLocal,
   };
 }
+
+export const deleteOrderByIdOrCode = deleteOrderFromStore;
 
 export function cleanText(val: unknown, maxLen = 240, fallback = ''): string {
   if (typeof val !== 'string') return fallback;
